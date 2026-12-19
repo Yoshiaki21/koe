@@ -29,7 +29,13 @@ pub trait AudioSource: Send {
 
 /// wav ファイルを読み、16kHz モノラル f32（-1.0〜1.0）に変換する
 pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, AudioError> {
-    let mut reader = hound::WavReader::open(path)?;
+    let file = std::io::BufReader::new(std::fs::File::open(path).map_err(hound::Error::from)?);
+    decode_wav_16k_mono(file)
+}
+
+/// wav のバイト列（ファイルやリクエストの本文）を 16kHz モノラル f32 に変換する
+pub fn decode_wav_16k_mono<R: std::io::Read>(input: R) -> Result<Vec<f32>, AudioError> {
+    let mut reader = hound::WavReader::new(input)?;
     let spec = reader.spec();
     let channels = spec.channels as usize;
     if channels == 0 {
@@ -68,4 +74,46 @@ pub fn resample_to_16k(samples: &[f32], rate: u32) -> Result<Vec<f32>, AudioErro
     let r = sherpa_onnx::LinearResampler::create(rate as i32, SAMPLE_RATE as i32)
         .ok_or(AudioError::Resampler)?;
     Ok(r.resample(samples, true))
+}
+
+/// 少しずつ届く音声を 16kHz に変換する（WebSocket で受け取る音声用）
+pub struct StreamResampler {
+    inner: Option<sherpa_onnx::LinearResampler>,
+}
+
+impl StreamResampler {
+    pub fn new(rate: u32) -> Result<Self, AudioError> {
+        let inner = if rate == SAMPLE_RATE {
+            None
+        } else {
+            Some(
+                sherpa_onnx::LinearResampler::create(rate as i32, SAMPLE_RATE as i32)
+                    .ok_or(AudioError::Resampler)?,
+            )
+        };
+        Ok(Self { inner })
+    }
+
+    pub fn process(&self, samples: &[f32], flush: bool) -> Vec<f32> {
+        match &self.inner {
+            None => samples.to_vec(),
+            Some(r) => r.resample(samples, flush),
+        }
+    }
+}
+
+/// 16kHz モノラル f32 を 16bit の wav ファイルに書く（デバッグ用の録音）
+pub fn write_wav_16k(path: &Path, samples: &[f32]) -> Result<(), AudioError> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec)?;
+    for &x in samples {
+        w.write_sample((x.clamp(-1.0, 1.0) * 32767.0) as i16)?;
+    }
+    w.finalize()?;
+    Ok(())
 }

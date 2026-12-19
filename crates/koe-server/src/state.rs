@@ -1,0 +1,236 @@
+//! サーバ全体の状態と、発話の認識（後処理・履歴・デバッグ用の保存）。
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use chrono::{DateTime, Local};
+use koe_core::config::Config;
+use koe_core::paths::Home;
+use koe_core::postprocess::PostProcessor;
+use koe_core::queue::RecognitionQueue;
+use serde::Serialize;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::{AdminAuth, TokenStore};
+use crate::error::ApiError;
+use crate::logging::LogRing;
+
+const HISTORY_MAX: usize = 200;
+
+/// WebSocket のクライアントに送る通知
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    ModelChanged(String),
+    ModelNotLoaded,
+}
+
+/// 管理画面（SSE）に送る通知
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AdminEvent {
+    /// モデルの状態が変わった（一覧を取り直す）
+    Models,
+    DownloadProgress {
+        model: String,
+        file: String,
+        received: u64,
+        total: u64,
+    },
+    ModelError {
+        model: String,
+        message: String,
+    },
+}
+
+/// 認識結果（WebSocket の final と、/transcribe の応答）
+#[derive(Debug, Clone, Serialize)]
+pub struct FinalEvent {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub utt_id: u64,
+    pub text: String,
+    pub raw_text: String,
+    pub model: String,
+    pub audio_ms: u64,
+    pub decode_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    pub time: DateTime<Local>,
+    pub utt_id: u64,
+    pub source: &'static str,
+    pub model: String,
+    pub text: String,
+    pub raw_text: String,
+    pub audio_ms: u64,
+    pub decode_ms: u64,
+}
+
+/// ダウンロード中・ロード中などの、ファイルからは分からないモデルの状態
+#[derive(Default)]
+pub struct ModelRuntime {
+    pub downloads: HashMap<String, (CancellationToken, u64, u64)>,
+    pub loading: Option<String>,
+    pub errors: HashMap<String, String>,
+}
+
+pub struct Inner {
+    pub home: Home,
+    pub config: RwLock<Config>,
+    pub postprocess: RwLock<Arc<PostProcessor>>,
+    pub queue: RecognitionQueue,
+    pub tokens: TokenStore,
+    pub admin: AdminAuth,
+    pub history: Mutex<VecDeque<HistoryEntry>>,
+    pub client_events: broadcast::Sender<ClientEvent>,
+    pub admin_events: broadcast::Sender<AdminEvent>,
+    pub logs: LogRing,
+    pub models: Mutex<ModelRuntime>,
+    utt_counter: AtomicU64,
+    pub started: Instant,
+}
+
+pub type AppState = Arc<Inner>;
+
+impl Inner {
+    pub fn new(home: Home, config: Config, logs: LogRing) -> anyhow::Result<AppState> {
+        let data = home.data_dir();
+        std::fs::create_dir_all(&data)?;
+        let postprocess = PostProcessor::new(&config.postprocess.replacements)?;
+        Ok(Arc::new(Self {
+            tokens: TokenStore::load(data.join("tokens.json"))?,
+            admin: AdminAuth::load(data.join("admin.json"))?,
+            home,
+            config: RwLock::new(config),
+            postprocess: RwLock::new(Arc::new(postprocess)),
+            queue: RecognitionQueue::start(),
+            history: Mutex::new(VecDeque::new()),
+            client_events: broadcast::channel(64).0,
+            admin_events: broadcast::channel(256).0,
+            logs,
+            models: Mutex::new(ModelRuntime::default()),
+            utt_counter: AtomicU64::new(1),
+            started: Instant::now(),
+        }))
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn next_utt_id(&self) -> u64 {
+        self.utt_counter.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    /// 1発話を認識し、後処理して結果を返す
+    pub async fn recognize_utterance(
+        &self,
+        utt_id: u64,
+        samples: Vec<f32>,
+        source: &'static str,
+    ) -> Result<FinalEvent, ApiError> {
+        let audio_ms = samples.len() as u64 * 1000 / koe_core::audio::SAMPLE_RATE as u64;
+        let cfg = self.config();
+        let recording = cfg.debug.save_recordings.then(|| samples.clone());
+        let r = self.queue.recognize(samples).await?;
+        let pp = self
+            .postprocess
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let text = pp.apply(&r.transcript.text);
+        let ev = FinalEvent {
+            kind: "final",
+            utt_id,
+            text,
+            raw_text: r.transcript.text,
+            model: r.model,
+            audio_ms,
+            decode_ms: r.transcript.decode_ms,
+        };
+        // 認識結果のテキストは、設定で有効にしたときだけログに出す
+        if cfg.debug.log_transcripts {
+            tracing::info!("認識 #{utt_id}: {}", ev.text);
+        } else {
+            tracing::debug!(
+                "認識 #{utt_id}: 音声 {}ms、処理 {}ms",
+                ev.audio_ms,
+                ev.decode_ms
+            );
+        }
+        let entry = HistoryEntry {
+            time: Local::now(),
+            utt_id,
+            source,
+            model: ev.model.clone(),
+            text: ev.text.clone(),
+            raw_text: ev.raw_text.clone(),
+            audio_ms,
+            decode_ms: ev.decode_ms,
+        };
+        if cfg.debug.save_history {
+            self.append_history_file(&entry);
+        }
+        if let Some(rec) = recording {
+            self.save_recording(&entry, &rec);
+        }
+        {
+            let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            if h.len() >= HISTORY_MAX {
+                h.pop_front();
+            }
+            h.push_back(entry);
+        }
+        Ok(ev)
+    }
+
+    fn append_history_file(&self, entry: &HistoryEntry) {
+        use std::io::Write;
+        let path = self.home.data_dir().join("history.jsonl");
+        let res = (|| -> anyhow::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            writeln!(f, "{}", serde_json::to_string(entry)?)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            tracing::warn!("history.jsonl に書けません: {e}");
+        }
+    }
+
+    fn save_recording(&self, entry: &HistoryEntry, samples: &[f32]) {
+        let dir = self.home.data_dir().join("recordings");
+        let name = format!(
+            "{}-{:06}.wav",
+            entry.time.format("%Y%m%d-%H%M%S"),
+            entry.utt_id
+        );
+        let res = std::fs::create_dir_all(&dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| {
+                koe_core::audio::write_wav_16k(&dir.join(name), samples).map_err(Into::into)
+            });
+        if let Err(e) = res {
+            tracing::warn!("録音を保存できません: {e}");
+        }
+    }
+}

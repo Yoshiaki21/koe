@@ -1,11 +1,23 @@
 //! koe：日本語音声入力サーバ（バイナリ）。
 
+mod admin;
+mod api;
+mod auth;
+mod bench;
+mod error;
+mod logging;
+mod models;
+mod server;
+mod service;
+mod state;
+mod web;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use koe_core::{audio, download, engine, models, paths::Home};
+use koe_core::{audio, config, download, engine, paths::Home};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -28,32 +40,45 @@ enum Command {
     /// 1ファイルを認識して標準出力に出す
     Transcribe {
         wav: PathBuf,
-        #[arg(long, default_value = "kanaria-v1-q8")]
-        model: String,
-        /// 推論スレッド数
-        #[arg(long, default_value_t = 4)]
-        threads: i32,
+        /// モデル（既定：config.toml の model.active）
+        #[arg(long)]
+        model: Option<String>,
+        /// 推論スレッド数（既定：config.toml の model.num_threads）
+        #[arg(long)]
+        threads: Option<i32>,
         /// 計測用：同じ音声を指定回数認識し、処理時間を標準エラーに出す
         #[arg(long, default_value_t = 1, hide = true)]
         repeat: u32,
     },
+    /// CER と RTF を測定して表で出す（<dir>/*.wav と同じ名前の *.txt）
+    Bench {
+        dir: PathBuf,
+        /// 測るモデル（複数指定可。既定：config.toml の model.active）
+        #[arg(long = "model", num_args = 1..)]
+        models: Vec<String>,
+        #[arg(long)]
+        threads: Option<i32>,
+    },
     /// モデルを取得するだけ（VAD のモデルも取得する）
     Download { model_id: String },
+    /// systemd のユーザーユニットを作る（Linux のみ）
+    InstallService,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(&cli.log_level))
-        .with_writer(std::io::stderr)
-        .init();
     let home = Home::resolve(cli.home.as_deref()).context("基準ディレクトリを決められません")?;
+    let command = cli.command.unwrap_or(Command::Serve);
+    if let Command::Serve = command {
+        return server::serve(home, &cli.log_level).await;
+    }
+    logging::init_stderr(&cli.log_level);
 
-    match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => bail!("serve はフェーズ1で実装します"),
+    match command {
+        Command::Serve => unreachable!(),
         Command::Download { model_id } => {
-            let preset = models::find_preset(&home, &model_id)?;
+            let preset = koe_core::models::find_preset(&home, &model_id)?;
             ensure_downloaded(&home, &preset, true).await
         }
         Command::Transcribe {
@@ -62,17 +87,42 @@ async fn main() -> Result<()> {
             threads,
             repeat,
         } => {
-            let preset = models::find_preset(&home, &model)?;
+            let cfg = config::load_or_create(&home.config_file())?;
+            let preset = koe_core::models::find_preset(
+                &home,
+                model.as_deref().unwrap_or(&cfg.model.active),
+            )?;
             ensure_downloaded(&home, &preset, false).await?;
+            let threads = threads.unwrap_or(cfg.model.num_threads);
             transcribe(&home, &preset, &wav, threads, repeat).await
         }
+        Command::Bench {
+            dir,
+            models,
+            threads,
+        } => {
+            let cfg = config::load_or_create(&home.config_file())?;
+            let models = if models.is_empty() {
+                vec![cfg.model.active.clone()]
+            } else {
+                models
+            };
+            bench::run(
+                &home,
+                &dir,
+                &models,
+                threads.unwrap_or(cfg.model.num_threads),
+            )
+            .await
+        }
+        Command::InstallService => service::install(&home),
     }
 }
 
 /// 手元にないファイルを取得する。`with_vad` なら VAD のモデルも取得する。
-async fn ensure_downloaded(
+pub(crate) async fn ensure_downloaded(
     home: &Home,
-    preset: &models::ModelPreset,
+    preset: &koe_core::models::ModelPreset,
     with_vad: bool,
 ) -> Result<()> {
     let mut items = download::missing_items(home, preset);
@@ -111,7 +161,7 @@ async fn ensure_downloaded(
 
 async fn transcribe(
     home: &Home,
-    preset: &models::ModelPreset,
+    preset: &koe_core::models::ModelPreset,
     wav: &Path,
     threads: i32,
     repeat: u32,

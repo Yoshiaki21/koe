@@ -42,47 +42,72 @@
 ### 2. 技術スタック
 - 言語/フレームワーク: Rust stable 1.100（edition 2024）、Cargo workspace（resolver 3）
 - DB: なし（`data/` 配下の JSON ファイル）
-- 主要ライブラリ: sherpa-onnx 2.0.4（静的リンク。ビルド済みライブラリは `target/sherpa-onnx-prebuilt/` にキャッシュ）、tokio 1.54、reqwest 0.13（rustls）、clap 4.6、hound 3.5、toml 1.2、thiserror 2 / anyhow 1、tracing
-- 認識エンジン: `sherpa-transducer`（フェーズ0で Kanaria をメタデータ追加なしで読めると確認）
+- 主要ライブラリ: sherpa-onnx 2.0.4（ASR と silero VAD。静的リンク。ビルド済みライブラリは `target/sherpa-onnx-prebuilt/` にキャッシュ）、axum 0.8（ws）、tokio 1.54、reqwest 0.13（rustls）、toml_edit 0.25、argon2 0.6、rust-embed 8、clap 4.6、hound 3.5、regex、tracing（+ tracing-appender）
+- WebUI: 素の HTML/JS/CSS（ビルド工程なし）。release ビルドで rust-embed により埋め込み（debug ビルドはディスクから読む）
+- 認識エンジン: `sherpa-transducer`（ユーザー決定。Kanaria はメタデータ追加なしで読める）
 
 ### 3. ディレクトリ構造 / Critical Paths（最重要）
 
 | やりたいこと | 場所 |
 |---|---|
 | CLI のサブコマンドを追加・変更する | `crates/koe-server/src/main.rs` |
+| API のルートを追加する | `crates/koe-server/src/server.rs`（ルーティング）、`api.rs`（クライアント API・WS）、`admin.rs`（管理 API） |
+| 認証（トークン・パスワード・セッション・localhost 判定） | `crates/koe-server/src/auth.rs`、ミドルウェアは `api.rs` の `client_guard` / `admin_guard` |
+| モデルのロード・取得・状態・state.json | `crates/koe-server/src/models.rs` |
+| 認識結果の後処理・履歴・デバッグ保存 | `crates/koe-server/src/state.rs`（`recognize_utterance`） |
+| ログ（ファイル・WebUI 用の直近ログ） | `crates/koe-server/src/logging.rs` |
+| bench / install-service | `crates/koe-server/src/bench.rs` / `service.rs` |
+| config.toml の項目・既定値・書き戻し | `crates/koe-core/src/config.rs`（`DEFAULT_CONFIG_TOML` と構造体の両方を直す） |
+| 発話の区切り（VAD・ptt） | `crates/koe-core/src/segmenter.rs` |
+| 認識キュー（1本の専用スレッド） | `crates/koe-core/src/queue.rs` |
+| 置換ルール | `crates/koe-core/src/postprocess.rs` |
+| CER の計算 | `crates/koe-core/src/cer.rs` |
 | モデルのプリセットを変更する | `crates/koe-core/models.toml`（バイナリに埋め込み。`<home>/models.toml` で上書き可） |
 | モデル・VAD のファイルの置き場所や URL | `crates/koe-core/src/models.rs` |
 | ダウンロード処理 | `crates/koe-core/src/download.rs` |
 | 認識エンジンを追加する | `crates/koe-core/src/engine/`（`AsrEngine` trait と `create_engine`） |
-| wav 読み込み・リサンプリング・`AudioSource` | `crates/koe-core/src/audio.rs` |
+| wav 読み書き・リサンプリング・`AudioSource` | `crates/koe-core/src/audio.rs` |
 | 基準ディレクトリ（config/models/data/logs の場所） | `crates/koe-core/src/paths.rs` |
+| WebUI | `web/index.html`、`web/app.js`、`web/style.css`、`web/worklet.js`（マイク→16kHz s16le） |
 | 他アプリ用クライアント | `crates/koe-client/`（フェーズ2で実装） |
-| WebUI の静的ファイル | `web/`（フェーズ1で実装） |
 | bench 用音声 | `testdata/`（音声は git 管理外） |
+| フェーズごとの報告 | `docs/progress/phase-N.md` |
 
 ### 4. 設計方針・規約
 - 実行時のファイルはすべて `Home`（実行ファイルの親 or `--home`）配下。他の場所に書かない（ポータブル構成のため）
-- 認識は同期 API。呼び出し側が `spawn_blocking` する（tokio ランタイムを止めないため）
+- 認識は同期 API。呼び出し側が `spawn_blocking` する（tokio ランタイムを止めないため）。キューは1本で FIFO
 - Kanaria の出力の `▁` は空白に置換して trim（公式 recognize.py と同じ扱い）
-- 推論スレッド数の既定は 4（フェーズ0の計測で 4 以上はほぼ頭打ち）
+- 推論スレッド数の既定は 4（フェーズ0の計測で 4 以上はほぼ頭打ち）。`[model].num_threads`
+- クライアントトークンは FusenRust と同じ方式（`Authorization: Bearer`、接頭辞＋32バイト乱数の hex、SHA-256 hex を保存）で、接頭辞は `koe_`
+- localhost の認証省略は、接続元・Host・Origin がすべてループバックのときだけ（DNS リバインディングと他サイトからの操作を防ぐため）
+- 管理 API はクライアントトークンでは通さない。WebUI は Cookie セッション（HttpOnly、SameSite=Strict）
+- config.toml の書き戻しは変わった値だけ toml_edit で差し替える（手書きのコメントを残すため）
+- 認識結果のテキストは `debug.log_transcripts` のときだけログに出す
 
 ### 5. よく使うコマンド
 
 ```bash
 cargo build --release
+./target/release/koe --home <dir> serve                 # http://127.0.0.1:18790/
 ./target/release/koe --home <dir> download kanaria-v1-q8
 ./target/release/koe --home <dir> transcribe a.wav [--model kanaria-v1-fp32] [--threads 4]
+./target/release/koe --home <dir> bench testdata/ --model kanaria-v1-q8 kanaria-v1-fp32
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
-- 開発中のモデル置き場は `--home` でリポジトリ外を指定すると、`target/release/` にモデルが溜まらない
+- 開発中は `--home` でリポジトリ外を指定する（`target/release/` にモデルや data が溜まらないように）
+- WebUI の変更を release バイナリで確かめるときは再ビルドが必要（埋め込みのため）
 
 ### 6. 既知の制約・注意点
+- **sherpa-onnx の VAD は大きな塊を一度に渡すと区切りを誤る**。必ず 512 サンプルずつ `accept_waveform` する
 - Kanaria は長い発話（数十秒）だと後半の句読点が消える。短く区切るほうがよい
 - 数字は漢数字、英字は小文字半角で出る（CER 計測時の表記揺れに注意）
+- LAN から http で WebUI を開くと、ブラウザがマイクとクリップボードを許可しない（secure context が必要）
+- ログのローテーションは UTC の日付で切り替わる（tracing-appender の仕様）
 - reqwest の既定 TLS は aws-lc-rs。Windows ビルドで cmake/NASM が要る可能性（未確認）
 
 ### 7. 変更履歴（任意）
-- 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer を提案（ユーザー確認待ち）。SPEC.md を docs/ に移動
+- 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer に決定。SPEC.md を docs/ に移動
+- 2026-12-20: フェーズ1実装（サーバ、WebUI、認証、bench）。ユーザー確認待ち
 
 ---
 

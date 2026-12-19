@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>koe</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>koe</h1>
+  <nav id="tabs">
+    <button data-tab="input" class="active">音声入力</button>
+    <button data-tab="models">モデル</button>
+    <button data-tab="tokens">トークン</button>
+    <button data-tab="settings">設定</button>
+    <button data-tab="status">状態</button>
+  </nav>
+  <div id="whoami"></div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<!-- ログイン -->
+<section id="login" class="hidden">
+  <div class="card narrow">
+    <h2>ログイン</h2>
+    <p id="login-msg" class="muted"></p>
+    <form id="login-form">
+      <label>管理用パスワード <input type="password" id="login-password" autocomplete="current-password"></label>
+      <button type="submit" class="primary">ログイン</button>
+    </form>
+  </div>
+</section>
+
+<main id="app" class="hidden">
+  <!-- 音声入力 -->
+  <section data-panel="input" class="panel">
+    <div class="card controls">
+      <button id="rec-toggle" class="primary big">開始</button>
+      <label>モード
+        <select id="mode">
+          <option value="vad">自動で区切る（VAD）</option>
+          <option value="ptt">押している間だけ（Push-to-talk）</option>
+        </select>
+      </label>
+      <button id="ptt" class="big" disabled title="押している間だけ録音（テキストエリアの外ではスペースキーでも操作可）">押して話す</button>
+      <div class="meter"><div id="meter-bar"></div></div>
+      <span id="rec-state" class="state idle">停止中</span>
+      <label class="inline"><input type="checkbox" id="auto-copy"> 自動コピー</label>
+    </div>
+    <div class="card">
+      <textarea id="text" rows="10" placeholder="認識結果がカーソルの位置に入ります"></textarea>
+      <div class="row">
+        <button id="copy-all">全文コピー</button>
+        <button id="clear-text">クリア</button>
+        <span id="copy-msg" class="muted"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>発話ごとの履歴</h3>
+      <ul id="utt-list" class="utt-list"></ul>
+    </div>
+  </section>
+
+  <!-- モデル -->
+  <section data-panel="models" class="panel hidden">
+    <div class="card">
+      <h3>プリセット</h3>
+      <table class="list">
+        <thead><tr><th>名前</th><th>ID</th><th>状態</th><th>サイズ</th><th></th></tr></thead>
+        <tbody id="model-rows"></tbody>
+      </table>
+      <div class="row"><button id="unload">アンロード</button></div>
+    </div>
+    <div class="card">
+      <h3>ロード中のモデル</h3>
+      <div id="loaded-detail" class="muted">なし</div>
+    </div>
+  </section>
+
+  <!-- トークン -->
+  <section data-panel="tokens" class="panel hidden">
+    <div class="card">
+      <h3>発行</h3>
+      <form id="token-form" class="row">
+        <input id="token-name" placeholder="名前（例：FusenRust ノートPC）" maxlength="100">
+        <button type="submit" class="primary">発行</button>
+      </form>
+      <div id="token-new" class="newtoken hidden">
+        <p><strong>このトークンは今だけ表示されます。</strong>控えてください。</p>
+        <code id="token-value"></code>
+        <button id="token-copy">コピー</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>一覧</h3>
+      <table class="list">
+        <thead><tr><th>名前</th><th>作成日時</th><th>最終使用日時</th><th></th></tr></thead>
+        <tbody id="token-rows"></tbody>
+      </table>
+      <p class="muted">使い方：<code>Authorization: Bearer &lt;トークン&gt;</code>（WebSocket は <code>?token=</code> も可）</p>
+    </div>
+  </section>
+
+  <!-- 設定 -->
+  <section data-panel="settings" class="panel hidden">
+    <form id="config-form">
+      <div class="card">
+        <h3>VAD（発話の区切り）</h3>
+        <div class="grid">
+          <label>しきい値 <input type="number" step="0.05" min="0.05" max="0.95" data-key="vad.threshold"></label>
+          <label>発話の終わりとみなす無音（ms） <input type="number" min="100" max="10000" step="50" data-key="vad.min_silence_ms"></label>
+          <label>これより短い発話は捨てる（ms） <input type="number" min="0" max="10000" step="50" data-key="vad.min_speech_ms"></label>
+          <label>発話の最大長（秒） <input type="number" min="1" max="55" data-key="vad.max_utterance_sec"></label>
+          <label>発話の前に含める音声（ms） <input type="number" min="0" max="2000" step="50" data-key="vad.pre_roll_ms"></label>
+        </div>
+      </div>
+      <div class="card">
+        <h3>置換ルール</h3>
+        <p class="muted">上から順に適用します。正規表現では <code>$1</code> などで参照できます。</p>
+        <table class="list">
+          <thead><tr><th>置換前</th><th>置換後</th><th>正規表現</th><th></th></tr></thead>
+          <tbody id="rule-rows"></tbody>
+        </table>
+        <button type="button" id="rule-add">ルールを追加</button>
+      </div>
+      <div class="card">
+        <h3>ブラウザの音声処理（マイク取得時）</h3>
+        <label class="inline"><input type="checkbox" data-key="browser_audio.echo_cancellation"> エコー除去</label>
+        <label class="inline"><input type="checkbox" data-key="browser_audio.noise_suppression"> ノイズ抑制</label>
+        <label class="inline"><input type="checkbox" data-key="browser_audio.auto_gain_control"> 自動音量調整</label>
+      </div>
+      <div class="card">
+        <h3>モデル</h3>
+        <div class="grid">
+          <label>起動時にロードするモデル（state.json が優先） <input data-key="model.active"></label>
+          <label>推論スレッド数（次のロードから） <input type="number" min="1" max="64" data-key="model.num_threads"></label>
+          <label class="inline"><input type="checkbox" data-key="model.autoload"> 起動時に自動でロードする</label>
+        </div>
+      </div>
+      <div class="card">
+        <h3>サーバ <span class="muted">（変更は再起動後に有効）</span></h3>
+        <div class="grid">
+          <label>待ち受けアドレス <input data-key="server.bind"></label>
+          <label>ポート <input type="number" min="1" max="65535" data-key="server.port"></label>
+          <label class="inline"><input type="checkbox" data-key="auth.allow_localhost_without_login"> localhost からは認証を省略する</label>
+        </div>
+      </div>
+      <div class="card">
+        <h3>デバッグ</h3>
+        <label class="inline"><input type="checkbox" data-key="debug.save_history"> 認識履歴を data/history.jsonl に保存</label>
+        <label class="inline"><input type="checkbox" data-key="debug.save_recordings"> 発話の音声を data/recordings/ に保存</label>
+        <label class="inline"><input type="checkbox" data-key="debug.log_transcripts"> 認識結果をログに出す</label>
+      </div>
+      <div class="row sticky">
+        <button type="submit" class="primary">設定を保存</button>
+        <span id="config-msg" class="muted"></span>
+      </div>
+    </form>
+    <div class="card">
+      <h3>管理用パスワード</h3>
+      <form id="password-form" class="grid">
+        <label id="pw-current-label">今のパスワード <input type="password" id="pw-current" autocomplete="current-password"></label>
+        <label>新しいパスワード（8文字以上） <input type="password" id="pw-new" autocomplete="new-password"></label>
+        <label>新しいパスワード（確認） <input type="password" id="pw-new2" autocomplete="new-password"></label>
+        <div class="row"><button type="submit">設定</button><span id="pw-msg" class="muted"></span></div>
+      </form>
+    </div>
+  </section>
+
+  <!-- 状態 -->
+  <section data-panel="status" class="panel hidden">
+    <div class="card">
+      <dl class="kv" id="status-kv"></dl>
+    </div>
+    <div class="card">
+      <h3>直近の処理時間</h3>
+      <table class="list">
+        <thead><tr><th>発話</th><th>モデル</th><th>音声</th><th>処理</th><th>RTF</th></tr></thead>
+        <tbody id="recent-rows"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3>ログ</h3>
+      <pre id="log" class="log"></pre>
+    </div>
+  </section>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

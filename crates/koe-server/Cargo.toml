@@ -10,9 +10,22 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 koe-core = { path = "../koe-core" }
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true

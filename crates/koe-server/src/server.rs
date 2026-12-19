@@ -1,0 +1,91 @@
+//! HTTP サーバの起動とルーティング。
+
+use std::net::SocketAddr;
+
+use anyhow::Context;
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn_with_state;
+use axum::routing::{delete, get, post, put};
+use koe_core::paths::Home;
+
+use crate::logging::LogRing;
+use crate::state::{AppState, Inner};
+use crate::{admin, api, models, web};
+
+pub fn router(st: AppState) -> Router {
+    let client = Router::new()
+        .route("/status", get(api::status))
+        .route("/transcribe", post(api::transcribe))
+        .route("/stream", get(api::stream))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .route_layer(from_fn_with_state(st.clone(), api::client_guard));
+
+    let admin_protected = Router::new()
+        .route("/models", get(admin::list_models))
+        .route("/models/{id}/load", post(admin::load_model))
+        .route("/models/unload", post(admin::unload_model))
+        .route("/models/{id}/download/cancel", post(admin::cancel_download))
+        .route("/tokens", get(admin::list_tokens).post(admin::create_token))
+        .route("/tokens/{id}", delete(admin::revoke_token))
+        .route("/config", get(admin::get_config).put(admin::put_config))
+        .route("/password", put(admin::set_password))
+        .route("/events", get(admin::events))
+        .route("/history", get(admin::history))
+        .route_layer(from_fn_with_state(st.clone(), api::admin_guard));
+
+    let admin_open = Router::new()
+        .route("/session", get(admin::session_info))
+        .route("/login", post(admin::login))
+        .route("/logout", post(admin::logout));
+
+    let v1 = Router::new()
+        .route("/health", get(api::health))
+        .merge(client)
+        .nest("/admin", admin_protected.merge(admin_open));
+
+    Router::new()
+        .nest("/api/v1", v1)
+        .fallback(get(web::static_file))
+        .with_state(st)
+}
+
+pub async fn serve(home: Home, log_level: &str) -> anyhow::Result<()> {
+    let ring = LogRing::new();
+    let _guard = crate::logging::init_server(log_level, &home.logs_dir(), &ring)
+        .context("ログを初期化できません")?;
+    let cfg = koe_core::config::load_or_create(&home.config_file())?;
+    let addr: SocketAddr = format!("{}:{}", cfg.server.bind, cfg.server.port)
+        .parse()
+        .context("server.bind / server.port が正しくありません")?;
+    let st = Inner::new(home, cfg, ring)?;
+
+    if let Some(id) = models::autoload_target(&st)
+        && let Err(e) = models::start_load(&st, &id)
+    {
+        tracing::warn!("モデル {id} を自動でロードできません: {}", e.message);
+    }
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("{addr} で待ち受けできません"))?;
+    tracing::info!(
+        "koe {} を起動しました: http://{addr}/",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !addr.ip().is_loopback() && !st.admin.password_set() {
+        tracing::warn!(
+            "LAN に公開していますが、管理用パスワードが未設定です。LAN からの管理はできません"
+        );
+    }
+    axum::serve(
+        listener,
+        router(st).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("終了します");
+    })
+    .await?;
+    Ok(())
+}
