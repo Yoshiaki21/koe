@@ -103,6 +103,7 @@ pub async fn status(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "model": st.queue.current_model(),
+        "loaded": st.queue.loaded_models(),
         "queue_len": st.queue.len(),
         "uptime_sec": st.started.elapsed().as_secs(),
         "recent": {
@@ -155,6 +156,9 @@ enum ClientMsg {
         format: String,
         #[serde(default)]
         mode: Mode,
+        /// 比較モード：各発話をロード済みの全モデルで認識する
+        #[serde(default)]
+        compare: bool,
     },
     Flush,
     Stop,
@@ -166,6 +170,9 @@ fn default_rate() -> u32 {
 fn default_format() -> String {
     "s16le".into()
 }
+
+/// (utt_id, 音声, 比較モードか)
+type Utterance = (u64, Vec<f32>, bool);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
@@ -180,6 +187,7 @@ struct Session {
     /// 届いたバイト列の端数（サンプルの途中で切れた分）
     remainder: Vec<u8>,
     current_utt: Option<u64>,
+    compare: bool,
 }
 
 pub async fn stream(State(st): State<AppState>, ws: WebSocketUpgrade) -> Response {
@@ -208,11 +216,16 @@ async fn run_session(st: AppState, socket: WebSocket) {
         }
     });
     // 発話を順番に認識して final を返すタスク（結果の順序を保つため1本にする）
-    let (utt_tx, mut utt_rx) = mpsc::unbounded_channel::<(u64, Vec<f32>)>();
+    let (utt_tx, mut utt_rx) = mpsc::unbounded_channel::<Utterance>();
     let rec_out = out_tx.clone();
     let rec_st = st.clone();
     let recognizer = tokio::spawn(async move {
-        while let Some((id, samples)) = utt_rx.recv().await {
+        while let Some((id, samples, compare)) = utt_rx.recv().await {
+            if compare {
+                let ev = rec_st.compare_utterance(id, samples).await;
+                let _ = rec_out.send(msg(ev)).await;
+                continue;
+            }
             let m = match rec_st.recognize_utterance(id, samples, "stream").await {
                 Ok(ev) => msg(serde_json::to_value(ev).unwrap_or_default()),
                 Err(e) if e.code == "model_not_loaded" => msg(json!({"type": "model_not_loaded"})),
@@ -239,9 +252,10 @@ async fn run_session(st: AppState, socket: WebSocket) {
                 match incoming {
                     Message::Text(t) => {
                         match serde_json::from_str::<ClientMsg>(t.as_str()) {
-                            Ok(ClientMsg::Start { sample_rate, format, mode }) => {
+                            Ok(ClientMsg::Start { sample_rate, format, mode, compare }) => {
                                 match start_session(&st, sample_rate, &format, mode) {
-                                    Ok(s) => {
+                                    Ok(mut s) => {
+                                        s.compare = compare;
                                         session = Some(s);
                                         let m = match st.queue.current_model() {
                                             Some(model) => msg(json!({"type": "ready", "model": model})),
@@ -340,6 +354,7 @@ fn start_session(
         segmenter,
         remainder: Vec::new(),
         current_utt: None,
+        compare: false,
     })
 }
 
@@ -374,7 +389,7 @@ async fn handle_events(
     s: &mut Session,
     evs: Result<Vec<SegEvent>, koe_core::segmenter::SegmenterError>,
     out: &mpsc::Sender<Message>,
-    utt_tx: &mpsc::UnboundedSender<(u64, Vec<f32>)>,
+    utt_tx: &mpsc::UnboundedSender<Utterance>,
 ) {
     let evs = match evs {
         Ok(v) => v,
@@ -400,7 +415,7 @@ async fn handle_events(
                         json!({"type": "speech_end", "utt_id": id, "audio_ms": audio_ms}),
                     ))
                     .await;
-                let _ = utt_tx.send((id, samples));
+                let _ = utt_tx.send((id, samples, s.compare));
             }
         }
     }

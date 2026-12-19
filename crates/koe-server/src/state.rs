@@ -19,6 +19,8 @@ use crate::error::ApiError;
 use crate::logging::LogRing;
 
 const HISTORY_MAX: usize = 200;
+/// 比較した発話の音声を保持する件数（testdata への保存用）
+const COMPARE_KEEP: usize = 20;
 
 /// WebSocket のクライアントに送る通知
 #[derive(Debug, Clone)]
@@ -90,6 +92,8 @@ pub struct Inner {
     pub admin_events: broadcast::Sender<AdminEvent>,
     pub logs: LogRing,
     pub models: Mutex<ModelRuntime>,
+    /// 直近に比較した発話の音声 (utt_id, 音声)
+    compare_audio: Mutex<VecDeque<(u64, Vec<f32>)>>,
     utt_counter: AtomicU64,
     pub started: Instant,
 }
@@ -113,6 +117,7 @@ impl Inner {
             admin_events: broadcast::channel(256).0,
             logs,
             models: Mutex::new(ModelRuntime::default()),
+            compare_audio: Mutex::new(VecDeque::new()),
             utt_counter: AtomicU64::new(1),
             started: Instant::now(),
         }))
@@ -199,6 +204,70 @@ impl Inner {
             h.push_back(entry);
         }
         Ok(ev)
+    }
+
+    /// 比較モード：1発話をロード済みの全モデルで認識し、compare イベントを返す（履歴には入れない）
+    pub async fn compare_utterance(&self, utt_id: u64, samples: Vec<f32>) -> serde_json::Value {
+        let audio_ms = samples.len() as u64 * 1000 / koe_core::audio::SAMPLE_RATE as u64;
+        {
+            let mut c = self.compare_audio.lock().unwrap_or_else(|e| e.into_inner());
+            if c.len() >= COMPARE_KEEP {
+                c.pop_front();
+            }
+            c.push_back((utt_id, samples.clone()));
+        }
+        let pp = self
+            .postprocess
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let results: Vec<serde_json::Value> = self
+            .queue
+            .recognize_all(samples)
+            .await
+            .into_iter()
+            .map(|(model, r)| match r {
+                Ok(r) => serde_json::json!({
+                    "model": model,
+                    "text": pp.apply(&r.transcript.text),
+                    "raw_text": r.transcript.text,
+                    "decode_ms": r.transcript.decode_ms,
+                }),
+                Err(e) => serde_json::json!({"model": model, "error": e.to_string()}),
+            })
+            .collect();
+        if results.is_empty() {
+            return serde_json::json!({"type": "model_not_loaded"});
+        }
+        serde_json::json!({"type": "compare", "utt_id": utt_id, "audio_ms": audio_ms, "results": results})
+    }
+
+    /// 比較した発話の音声と正解テキストを <home>/testdata に保存する。保存したファイル名（拡張子なし）を返す
+    pub fn save_compare(&self, utt_id: u64, reference: &str) -> Result<String, ApiError> {
+        let samples = self
+            .compare_audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(id, _)| *id == utt_id)
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| {
+                ApiError::not_found("この発話の音声は残っていません（直近の20件まで）")
+            })?;
+        let dir = self.home.root().join("testdata");
+        let stem = format!("{}-{utt_id:06}", Local::now().format("%Y%m%d-%H%M%S"));
+        let res = std::fs::create_dir_all(&dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| {
+                koe_core::audio::write_wav_16k(&dir.join(format!("{stem}.wav")), &samples)
+                    .map_err(anyhow::Error::from)
+            })
+            .and_then(|_| {
+                std::fs::write(dir.join(format!("{stem}.txt")), format!("{reference}\n"))
+                    .map_err(anyhow::Error::from)
+            });
+        res.map_err(|e| ApiError::internal(format!("保存できません: {e}")))?;
+        Ok(stem)
     }
 
     fn append_history_file(&self, entry: &HistoryEntry) {

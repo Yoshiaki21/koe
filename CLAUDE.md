@@ -44,7 +44,7 @@
 - DB: なし（`data/` 配下の JSON ファイル）
 - 主要ライブラリ: sherpa-onnx 2.0.4（ASR と silero VAD。静的リンク。ビルド済みライブラリは `target/sherpa-onnx-prebuilt/` にキャッシュ）、axum 0.8（ws）、tokio 1.54、reqwest 0.13（rustls）、toml_edit 0.25、argon2 0.6、rust-embed 8、clap 4.6、hound 3.5、regex、tracing（+ tracing-appender）
 - WebUI: 素の HTML/JS/CSS（ビルド工程なし）。release ビルドで rust-embed により埋め込み（debug ビルドはディスクから読む）
-- 認識エンジン: `sherpa-transducer`（ユーザー決定。Kanaria はメタデータ追加なしで読める）
+- 認識エンジン: `sherpa-transducer` のみ（ユーザー決定）。Kanaria は `model_type = "transducer"`、Haas-ja は sherpa-onnx 形式の変換版を `"nemo_transducer"`・`feature_dim = 128` で読む（自前の変換や ort は使わない）
 
 ### 3. ディレクトリ構造 / Critical Paths（最重要）
 
@@ -59,10 +59,11 @@
 | bench / install-service | `crates/koe-server/src/bench.rs` / `service.rs` |
 | config.toml の項目・既定値・書き戻し | `crates/koe-core/src/config.rs`（`DEFAULT_CONFIG_TOML` と構造体の両方を直す） |
 | 発話の区切り（VAD・ptt） | `crates/koe-core/src/segmenter.rs` |
-| 認識キュー（1本の専用スレッド） | `crates/koe-core/src/queue.rs` |
+| 認識キュー（1本の専用スレッド。複数モデル・メインモデル・比較） | `crates/koe-core/src/queue.rs` |
+| 比較モード（WS の compare、testdata への保存） | `crates/koe-server/src/state.rs`（`compare_utterance` / `save_compare`）、WebUI は `app.js` の「比較」 |
 | 置換ルール | `crates/koe-core/src/postprocess.rs` |
 | CER の計算 | `crates/koe-core/src/cer.rs` |
-| モデルのプリセットを変更する | `crates/koe-core/models.toml`（バイナリに埋め込み。`<home>/models.toml` で上書き可） |
+| モデルのプリセットを変更する | `crates/koe-core/models.toml`（バイナリに埋め込み。`<home>/models.toml` で上書き可）。項目の定義は `models.rs` の `ModelPreset` |
 | モデル・VAD のファイルの置き場所や URL | `crates/koe-core/src/models.rs` |
 | ダウンロード処理 | `crates/koe-core/src/download.rs` |
 | 認識エンジンを追加する | `crates/koe-core/src/engine/`（`AsrEngine` trait と `create_engine`） |
@@ -78,6 +79,8 @@
 - 認識は同期 API。呼び出し側が `spawn_blocking` する（tokio ランタイムを止めないため）。キューは1本で FIFO
 - Kanaria の出力の `▁` は空白に置換して trim（公式 recognize.py と同じ扱い）
 - 推論スレッド数の既定は 4（フェーズ0の計測で 4 以上はほぼ頭打ち）。`[model].num_threads`
+- 複数のモデルを同時にロードでき、1つがメイン（音声入力・API はメイン、比較モードは全部）。「メインとしてロード」は旧メインをアンロードする（メモリのため）
+- 変換版モデルの revision はコミット SHA で固定する（タグがないため）
 - クライアントトークンは FusenRust と同じ方式（`Authorization: Bearer`、接頭辞＋32バイト乱数の hex、SHA-256 hex を保存）で、接頭辞は `koe_`
 - localhost の認証省略は、接続元・Host・Origin がすべてループバックのときだけ（DNS リバインディングと他サイトからの操作を防ぐため）
 - 管理 API はクライアントトークンでは通さない。WebUI は Cookie セッション（HttpOnly、SameSite=Strict）
@@ -100,6 +103,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 ### 6. 既知の制約・注意点
 - **sherpa-onnx の VAD は大きな塊を一度に渡すと区切りを誤る**。必ず 512 サンプルずつ `accept_waveform` する
 - Kanaria は長い発話（数十秒）だと後半の句読点が消える。短く区切るほうがよい
+- Haas-ja v1.0 は発話の直前の無音が短いと最初の語を落とす → プリセットの `pad_ms = 300` で前後に無音を足している
+- `haas-ja-v1.5-int8` は第三者の非公式変換。公式の `Haas-ja-v1.5-ONNX` は sherpa-onnx 形式ではないので読めない
+- テストで自分のサーバを起動するときは、ユーザーが 18790 番で koe を動かしていることがあるので、別のポートの home を使う
 - 数字は漢数字、英字は小文字半角で出る（CER 計測時の表記揺れに注意）
 - LAN から http で WebUI を開くと、ブラウザがマイクとクリップボードを許可しない（secure context が必要）
 - ログのローテーションは UTC の日付で切り替わる（tracing-appender の仕様）
@@ -107,7 +113,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 
 ### 7. 変更履歴（任意）
 - 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer に決定。SPEC.md を docs/ に移動
-- 2026-12-20: フェーズ1実装（サーバ、WebUI、認証、bench）。ユーザー確認待ち
+- 2026-12-20: フェーズ1完了（ユーザー確認済み。VAD の区切りの調整は最後に行う）
+- 2026-12-20: フェーズ1.5実装（Haas-ja v1.0/v1.5、複数モデルのロード、比較モード）。自前変換・OrtTdtEngine は不要と決定。ユーザー確認待ち
 
 ---
 

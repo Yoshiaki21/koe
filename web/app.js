@@ -118,6 +118,7 @@ function selectTab(name) {
   if (name === "tokens") loadTokens();
   if (name === "settings") loadConfig();
   if (name === "status") loadStatus();
+  if (name === "compare") loadModels();
 }
 for (const b of $$("#tabs button")) b.addEventListener("click", () => selectTab(b.dataset.tab));
 
@@ -125,6 +126,11 @@ for (const b of $$("#tabs button")) b.addEventListener("click", () => selectTab(
 // 音声入力
 // ------------------------------------------------------------------
 
+// 録音は音声入力タブと比較タブで共通。同時に録音できるのは1つだけ
+const UIS = {
+  input: { tab: "input", toggle: "#rec-toggle", ptt: "#ptt", meter: "#meter-bar", state: "#rec-state", mode: "#mode", compare: false },
+  compare: { tab: "compare", toggle: "#cmp-toggle", ptt: "#cmp-ptt", meter: "#cmp-meter-bar", state: "#cmp-state", mode: "#cmp-mode", compare: true },
+};
 const rec = {
   ws: null,
   ctx: null,
@@ -133,6 +139,7 @@ const rec = {
   running: false,
   pressed: false,
   mode: "vad",
+  ui: UIS.input,
 };
 let config = null;
 const textArea = $("#text");
@@ -143,22 +150,35 @@ for (const ev of ["keyup", "click", "select", "input", "blur"]) textArea.addEven
 
 $("#auto-copy").checked = localStorage.getItem("koe.autoCopy") === "1";
 $("#auto-copy").addEventListener("change", (e) => localStorage.setItem("koe.autoCopy", e.target.checked ? "1" : "0"));
-$("#mode").value = localStorage.getItem("koe.mode") || "vad";
-$("#mode").addEventListener("change", async (e) => {
-  localStorage.setItem("koe.mode", e.target.value);
-  if (rec.running) { await stopRec(); await startRec(); }
-  updatePttButton();
-});
+for (const ui of Object.values(UIS)) {
+  const key = "koe.mode." + ui.tab;
+  $(ui.mode).value = localStorage.getItem(key) || "vad";
+  $(ui.mode).addEventListener("change", async (e) => {
+    localStorage.setItem(key, e.target.value);
+    if (rec.running && rec.ui === ui) { await stopRec(); await startRec(ui); }
+    updatePttButtons();
+  });
+  $(ui.toggle).addEventListener("click", async () => {
+    if (rec.running && rec.ui === ui) return stopRec();
+    if (rec.running) await stopRec();
+    startRec(ui);
+  });
+  $(ui.ptt).addEventListener("pointerdown", (e) => { e.preventDefault(); pttDown(); });
+  $(ui.ptt).addEventListener("pointerup", pttUp);
+  $(ui.ptt).addEventListener("pointerleave", pttUp);
+}
 
 function setState(kind) {
   const labels = { idle: "停止中", waiting: "待機", speaking: "発話中", recognizing: "認識中" };
-  const s = $("#rec-state");
+  const s = $(rec.ui.state);
   s.textContent = labels[kind];
   s.className = "state " + kind;
 }
 
-function updatePttButton() {
-  $("#ptt").disabled = !(rec.running && rec.mode === "ptt");
+function updatePttButtons() {
+  for (const ui of Object.values(UIS)) {
+    $(ui.ptt).disabled = !(rec.running && rec.ui === ui && rec.mode === "ptt");
+  }
 }
 
 function insertText(t) {
@@ -189,27 +209,33 @@ function addUtterance(ev) {
   $("#utt-list").prepend(li);
 }
 
-function onServerMessage(msg) {
+function onServerMessage(msg, ui) {
+  // 停止後に届いた結果（停止時に残っていた音声の分）は、状態表示を変えずに反映だけする
+  const live = rec.running && rec.ui === ui;
   switch (msg.type) {
-    case "ready": banner(""); setState("waiting"); break;
-    case "speech_start": if (rec.running) setState("speaking"); break;
-    case "speech_end": if (rec.running) setState("recognizing"); break;
+    case "ready": banner(""); if (live) setState("waiting"); break;
+    case "speech_start": if (live) setState("speaking"); break;
+    case "speech_end": if (live) setState("recognizing"); break;
     case "final":
-      // 停止後に届いた結果（停止時に残っていた音声の分）は、状態表示を変えずに挿入だけする
-      if (rec.running) setState(rec.mode === "ptt" && rec.pressed ? "speaking" : "waiting");
+      if (live) setState(rec.mode === "ptt" && rec.pressed ? "speaking" : "waiting");
       insertText(msg.text);
       addUtterance(msg);
       if ($("#auto-copy").checked && msg.text) copyText(msg.text, "コピーしました");
       break;
-    case "model_changed": banner(""); break;
+    case "compare":
+      if (live) setState(rec.mode === "ptt" && rec.pressed ? "speaking" : "waiting");
+      addCompareResult(msg);
+      break;
+    case "model_changed": banner(""); if (ui.compare) loadModels(); break;
     case "model_not_loaded": banner("モデルがロードされていません。モデルタブでロードしてください。"); break;
     case "error": banner(`エラー：${msg.message}`); break;
   }
 }
 
-async function startRec() {
+async function startRec(ui) {
   if (rec.running) return;
-  rec.mode = $("#mode").value;
+  rec.ui = ui;
+  rec.mode = $(ui.mode).value;
   const ba = (config && config.browser_audio) || {};
   try {
     rec.stream = await navigator.mediaDevices.getUserMedia({
@@ -231,39 +257,41 @@ async function startRec() {
   src.connect(rec.node);
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  rec.ws = new WebSocket(`${proto}//${location.host}${API}/stream`);
-  rec.ws.binaryType = "arraybuffer";
-  rec.ws.onopen = () => rec.ws.send(JSON.stringify({ type: "start", sample_rate: 16000, format: "s16le", mode: rec.mode }));
-  rec.ws.onmessage = (e) => { try { onServerMessage(JSON.parse(e.data)); } catch (_) { /* 無視 */ } };
-  rec.ws.onclose = () => { if (rec.running) { banner("サーバとの接続が切れました"); cleanupRec(); } };
+  const ws = new WebSocket(`${proto}//${location.host}${API}/stream`);
+  rec.ws = ws;
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => ws.send(JSON.stringify({ type: "start", sample_rate: 16000, format: "s16le", mode: rec.mode, compare: ui.compare }));
+  ws.onmessage = (e) => { try { onServerMessage(JSON.parse(e.data), ui); } catch (err) { console.error(err); } };
+  ws.onclose = () => { if (rec.running && rec.ws === ws) { banner("サーバとの接続が切れました"); cleanupRec(); } };
 
   rec.node.port.onmessage = (e) => {
     const { pcm, rms } = e.data;
-    $("#meter-bar").style.width = Math.min(100, Math.sqrt(rms) * 220) + "%";
+    $(ui.meter).style.width = Math.min(100, Math.sqrt(rms) * 220) + "%";
     const sending = rec.mode === "vad" || rec.pressed;
     if (sending && rec.ws && rec.ws.readyState === WebSocket.OPEN) rec.ws.send(pcm);
   };
 
   rec.running = true;
-  $("#rec-toggle").textContent = "停止";
-  $("#rec-toggle").classList.add("recording");
+  $(ui.toggle).textContent = "停止";
+  $(ui.toggle).classList.add("recording");
   setState("waiting");
-  updatePttButton();
+  updatePttButtons();
 }
 
 function cleanupRec() {
+  const ui = rec.ui;
   rec.running = false;
   rec.pressed = false;
   if (rec.node) rec.node.port.onmessage = null;
   if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop());
   if (rec.ctx) rec.ctx.close();
   rec.stream = rec.ctx = rec.node = null;
-  $("#rec-toggle").textContent = "開始";
-  $("#rec-toggle").classList.remove("recording");
-  $("#ptt").classList.remove("pressed");
-  $("#meter-bar").style.width = "0";
+  $(ui.toggle).textContent = "開始";
+  $(ui.toggle).classList.remove("recording");
+  $(ui.ptt).classList.remove("pressed");
+  $(ui.meter).style.width = "0";
   setState("idle");
-  updatePttButton();
+  updatePttButtons();
 }
 
 async function stopRec() {
@@ -278,30 +306,26 @@ async function stopRec() {
   }
 }
 
-$("#rec-toggle").addEventListener("click", () => (rec.running ? stopRec() : startRec()));
-
 function pttDown() {
   if (!rec.running || rec.mode !== "ptt" || rec.pressed) return;
   rec.pressed = true;
-  $("#ptt").classList.add("pressed");
+  $(rec.ui.ptt).classList.add("pressed");
   setState("speaking");
 }
 function pttUp() {
   if (!rec.pressed) return;
   rec.pressed = false;
-  $("#ptt").classList.remove("pressed");
+  $(rec.ui.ptt).classList.remove("pressed");
   setState("recognizing");
   if (rec.ws && rec.ws.readyState === WebSocket.OPEN) rec.ws.send(JSON.stringify({ type: "flush" }));
-  // 音声がなければ final は来ないので、少ししたら待機に戻す
-  setTimeout(() => { if (!rec.pressed && $("#rec-state").textContent === "認識中") setState("waiting"); }, 3000);
+  // 音声がなければ結果は来ないので、少ししたら待機に戻す
+  const ui = rec.ui;
+  setTimeout(() => { if (rec.running && rec.ui === ui && !rec.pressed && $(ui.state).textContent === "認識中") setState("waiting"); }, 3000);
 }
-$("#ptt").addEventListener("pointerdown", (e) => { e.preventDefault(); pttDown(); });
-$("#ptt").addEventListener("pointerup", pttUp);
-$("#ptt").addEventListener("pointerleave", pttUp);
-// スペースキー：入力欄にフォーカスがないときだけ使う
+// スペースキー：録音中のタブを開いていて、入力欄にフォーカスがないときだけ使う
 const typing = () => ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName);
 document.addEventListener("keydown", (e) => {
-  if (e.code === "Space" && currentTab === "input" && !typing() && rec.mode === "ptt" && rec.running) {
+  if (e.code === "Space" && rec.running && currentTab === rec.ui.tab && !typing() && rec.mode === "ptt") {
     e.preventDefault();
     if (!e.repeat) pttDown();
   }
@@ -312,6 +336,80 @@ document.addEventListener("keyup", (e) => {
 
 $("#copy-all").addEventListener("click", () => copyText(textArea.value, "全文をコピーしました"));
 $("#clear-text").addEventListener("click", () => { textArea.value = ""; caret = { start: 0, end: 0 }; });
+
+// ------------------------------------------------------------------
+// 比較
+// ------------------------------------------------------------------
+
+// CER（サーバの koe-core/src/cer.rs と同じ正規化）
+const normStrict = (s) => Array.from(s.replace(/\s/gu, ""));
+const normFlex = (s) => Array.from(s.normalize("NFKC").replace(/[\p{P}\p{S}\s]/gu, ""));
+function editDistance(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 0; i < a.length; i++) {
+    const cur = [i + 1];
+    for (let j = 0; j < b.length; j++) {
+      cur[j + 1] = Math.min(prev[j] + (a[i] === b[j] ? 0 : 1), prev[j + 1] + 1, cur[j] + 1);
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+}
+function cer(ref, hyp, norm) {
+  const r = norm(ref);
+  if (!r.length) return null;
+  return (editDistance(r, norm(hyp)) / r.length) * 100;
+}
+const fmtCer = (v) => (v === null ? "—" : v.toFixed(1) + "%");
+
+function renderCompareTable(card) {
+  const ev = card._ev;
+  const ref = card.querySelector(".cmp-ref").value.trim();
+  const rows = ev.results.map((r) => el("tr", {},
+    el("td", {}, el("code", {}, r.model)),
+    el("td", { class: "cmp-text", title: r.raw_text && r.raw_text !== r.text ? "置換前：" + r.raw_text : null },
+      r.error ? el("span", { class: "err" }, r.error) : r.text || "（なし）"),
+    el("td", {}, r.error ? "—" : `${r.decode_ms} ms`),
+    el("td", {}, r.error ? "—" : (r.decode_ms / Math.max(1, ev.audio_ms)).toFixed(4)),
+    el("td", {}, r.error || !ref ? "—" : fmtCer(cer(ref, r.text, normStrict))),
+    el("td", {}, r.error || !ref ? "—" : fmtCer(cer(ref, r.text, normFlex)))));
+  card.querySelector("tbody").replaceChildren(...rows);
+}
+
+function addCompareResult(ev) {
+  const ref = $("#cmp-reference").value.trim();
+  const msg = el("span", { class: "muted" });
+  const card = el("div", { class: "card" },
+    el("h3", {}, `#${ev.utt_id}（${(ev.audio_ms / 1000).toFixed(1)}秒）`),
+    el("table", { class: "list" },
+      el("thead", {}, el("tr", {}, ...["モデル", "結果", "処理", "RTF", "CER strict", "CER flex"].map((h) => el("th", {}, h)))),
+      el("tbody", {})),
+    el("div", { class: "row" },
+      el("input", { class: "cmp-ref", placeholder: "正解テキスト（CER の計算と保存に使う）", value: ref }),
+      el("button", {
+        onclick: async () => {
+          const reference = card.querySelector(".cmp-ref").value.trim();
+          if (!reference) { msg.textContent = "正解テキストを入力してください"; return; }
+          try {
+            const d = await api("POST", `/admin/compare/${ev.utt_id}/save`, { reference });
+            msg.textContent = `testdata/${d.name}.wav に保存しました`;
+          } catch (err) { msg.textContent = err.message; }
+        },
+      }, "testdata に保存"),
+      msg));
+  card._ev = ev;
+  card.querySelector(".cmp-ref").addEventListener("input", () => renderCompareTable(card));
+  renderCompareTable(card);
+  $("#cmp-results").prepend(card);
+}
+
+function renderCompareModels() {
+  const loaded = modelsCache.filter((m) => m.state === "loaded");
+  loaded.sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
+  $("#cmp-models").replaceChildren(loaded.length
+    ? `比較するモデル（${loaded.length}）：` + loaded.map((m) => m.name + (m.primary ? "［メイン］" : "")).join("、")
+    : "ロード済みのモデルがありません");
+}
 
 // ------------------------------------------------------------------
 // モデル
@@ -326,47 +424,54 @@ async function loadModels() {
   try {
     const d = await api("GET", "/admin/models");
     modelsCache = d.models;
-    renderModels(d.loaded);
-    banner(d.loaded ? "" : "モデルがロードされていません。モデルタブでロードしてください。");
+    renderModels();
+    banner(d.primary ? "" : "モデルがロードされていません。モデルタブでロードしてください。");
   } catch (err) { if (err.status !== 401) banner(err.message); }
 }
 
-function renderModels(loaded) {
+function renderModels() {
   const rows = modelsCache.map((m) => {
-    let stateCell = el("span", { class: "badge " + m.state }, STATE_LABEL[m.state] || m.state);
-    const cell = el("td", {}, stateCell);
+    const cell = el("td", {}, el("span", { class: "badge " + m.state }, STATE_LABEL[m.state] || m.state));
+    if (m.primary) cell.append(" ", el("span", { class: "badge primary" }, "メイン"));
     if (m.state === "downloading" && m.total) {
       const pct = (m.received / m.total) * 100;
       cell.append(" ", el("span", { class: "progress" }, el("div", { style: `width:${pct.toFixed(1)}%` })),
         ` ${pct.toFixed(1)}% (${fmtBytes(m.received)} / ${fmtBytes(m.total)})`);
     }
     if (m.error) cell.append(el("div", { class: "err" }, m.error));
-    const actions = el("td", {});
+    const actions = el("td", { class: "actions" });
+    const btn = (label, path, body, cls) =>
+      el("button", { class: cls || "", onclick: () => act("POST", path, body) }, label);
     if (m.state === "downloading") {
-      actions.append(el("button", { onclick: () => act("POST", `/admin/models/${m.id}/download/cancel`) }, "中断"));
-    } else if (m.state !== "loaded" && m.state !== "loading") {
-      actions.append(el("button", { class: "primary", onclick: () => act("POST", `/admin/models/${m.id}/load`) },
-        m.state === "not_downloaded" ? "取得してロード" : "ロード"));
+      actions.append(btn("中断", `/admin/models/${m.id}/download/cancel`));
+    } else if (m.state === "loaded") {
+      if (!m.primary) actions.append(btn("メインにする", `/admin/models/${m.id}/load`, { as: "primary" }, "primary"));
+      actions.append(btn("アンロード", `/admin/models/${m.id}/unload`));
+    } else if (m.state !== "loading") {
+      const fetchNote = m.state === "not_downloaded" ? "取得して" : "";
+      actions.append(
+        btn(`${fetchNote}メインとしてロード`, `/admin/models/${m.id}/load`, { as: "primary" }, "primary"),
+        btn(`${fetchNote}追加でロード`, `/admin/models/${m.id}/load`, { as: "additional" }));
     }
     return el("tr", {}, el("td", {}, m.name), el("td", {}, el("code", {}, m.id)), cell,
       el("td", {}, fmtBytes(m.size_bytes)), actions);
   });
   $("#model-rows").replaceChildren(...rows);
-  const lm = modelsCache.find((m) => m.id === loaded);
-  $("#unload").disabled = !lm;
-  $("#loaded-detail").replaceChildren(lm
-    ? el("dl", { class: "kv" },
-        el("dt", {}, "名前"), el("dd", {}, lm.name),
+  const loaded = modelsCache.filter((m) => m.state === "loaded").sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
+  $("#unload").disabled = !loaded.length;
+  $("#loaded-detail").replaceChildren(...(loaded.length
+    ? loaded.map((lm) => el("dl", { class: "kv detail" },
+        el("dt", {}, "名前"), el("dd", {}, lm.name + (lm.primary ? "（メイン）" : "")),
         el("dt", {}, "ID"), el("dd", {}, lm.id),
-        el("dt", {}, "エンジン"), el("dd", {}, lm.engine),
         el("dt", {}, "取得元"), el("dd", {}, `${lm.repo}（${lm.revision}）`),
         el("dt", {}, "ファイル"), el("dd", {}, lm.files.join(", ")),
-        el("dt", {}, "サイズ"), el("dd", {}, fmtBytes(lm.size_bytes)))
-    : "なし");
+        el("dt", {}, "サイズ"), el("dd", {}, fmtBytes(lm.size_bytes))))
+    : ["なし"]));
+  renderCompareModels();
 }
 
-async function act(method, path) {
-  try { await api(method, path); } catch (err) { banner(err.message); }
+async function act(method, path, body) {
+  try { await api(method, path, body); } catch (err) { banner(err.message); }
   loadModels();
 }
 $("#unload").addEventListener("click", () => act("POST", "/admin/models/unload"));
@@ -381,7 +486,7 @@ function connectEvents() {
     if (ev.type === "models") loadModels();
     else if (ev.type === "download_progress") {
       const m = modelsCache.find((x) => x.id === ev.model);
-      if (m) { m.state = "downloading"; m.received = ev.received; m.total = ev.total; renderModels(null); }
+      if (m) { m.state = "downloading"; m.received = ev.received; m.total = ev.total; renderModels(); }
     } else if (ev.type === "model_error") banner(`モデル ${ev.model}：${ev.message}`);
     else if (ev.type === "logs") { $("#log").textContent = ev.lines.join("\n"); scrollLog(); }
     else if (ev.type === "log") {

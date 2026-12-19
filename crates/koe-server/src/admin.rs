@@ -154,21 +154,48 @@ pub async fn set_password(
 pub async fn list_models(State(st): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     Ok(Json(json!({
         "models": models::list(&st)?,
-        "loaded": st.queue.current_model(),
+        "primary": st.queue.current_model(),
+        "loaded": st.queue.loaded_models(),
     })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct LoadReq {
+    /// "primary"（既定）または "additional"
+    #[serde(rename = "as", default)]
+    load_as: Option<String>,
 }
 
 pub async fn load_model(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    body: Option<Json<LoadReq>>,
 ) -> Result<Response, ApiError> {
-    models::start_load(&st, &id)?;
+    let primary = match body.and_then(|b| b.0.load_as).as_deref() {
+        None | Some("primary") => true,
+        Some("additional") => false,
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "bad_request",
+                format!("as は primary か additional で指定してください（{other}）"),
+            ));
+        }
+    };
+    models::start_load(&st, &id, primary)?;
     Ok((StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response())
 }
 
-pub async fn unload_model(State(st): State<AppState>) -> Json<serde_json::Value> {
-    models::unload(&st);
+pub async fn unload_all(State(st): State<AppState>) -> Json<serde_json::Value> {
+    models::unload_all(&st);
     Json(json!({"ok": true}))
+}
+
+pub async fn unload_model(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    models::unload_one(&st, &id)?;
+    Ok(Json(json!({"ok": true})))
 }
 
 pub async fn cancel_download(
@@ -257,6 +284,36 @@ pub async fn put_config(
     Ok(Json(
         json!({"ok": true, "restart_required": restart_required}),
     ))
+}
+
+// ----------------------------------------------------------------------
+// 比較モード
+// ----------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct SaveCompareReq {
+    reference: String,
+}
+
+pub async fn save_compare(
+    State(st): State<AppState>,
+    Path(utt_id): Path<u64>,
+    Json(req): Json<SaveCompareReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let reference = req.reference.trim();
+    if reference.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_reference",
+            "正解テキストを入力してください",
+        ));
+    }
+    let st2 = st.clone();
+    let reference = reference.to_string();
+    let stem = tokio::task::spawn_blocking(move || st2.save_compare(utt_id, &reference))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+    tracing::info!("比較の音声を testdata に保存しました: {stem}");
+    Ok(Json(json!({"ok": true, "name": stem})))
 }
 
 // ----------------------------------------------------------------------

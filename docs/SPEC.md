@@ -154,7 +154,7 @@ allow_localhost_without_login = true
 [[model]]
 id = "kanaria-v1-q8"
 name = "Kanaria v1.0（INT8）"
-engine = "sherpa-transducer"   # フェーズ0の結果によっては "ort-rnnt"
+engine = "sherpa-transducer"   # フェーズ0で確定
 repo = "Parakeet-Inc/kanaria"
 revision = "v1.0"
 files = ["onnx/v1_0/encoder.q8.onnx", "onnx/v1_0/decoder.onnx", "onnx/v1_0/joiner.onnx",
@@ -202,8 +202,8 @@ encoder = "onnx/v1_0/encoder.onnx"
 
 ## 9. 認識エンジン
 - フェーズ1の実装：`SherpaTransducerEngine`（sherpa-onnx の Rust crate で OfflineRecognizer を transducer 設定で使う）。
-- フェーズ0で sherpa-onnx が Kanaria を読めなかった場合の代わり：`OrtRnntEngine`（`ort` crate で encoder・decoder・joiner を直接呼び、RNN-T の greedy 探索を Rust で書く。特徴量の抽出は `model.json` の前処理の仕様に従う）。
-- フェーズ1.5で `OrtTdtEngine`（Haas-ja-v1.0 用）を追加する。`ort` を使う部分は共通化しておく。
+- フェーズ0で sherpa-onnx が Kanaria を読めると確認したため、`OrtRnntEngine` は作らない（2026-12-20 決定）。
+- Haas-ja も sherpa-onnx 形式の変換版を `SherpaTransducerEngine`（`model_type = "nemo_transducer"`）で読む。`OrtTdtEngine` は作らない（16章 フェーズ1.5）。
 
 ---
 
@@ -345,11 +345,50 @@ koe install-service               systemd のユーザーユニットを作る�
   - `koe bench testdata/` が動く。
   - 実行ファイルのディレクトリ以外に、ファイルが作られていない。
 
-### フェーズ1.5：Haas-ja-v1.0 対応と比較モード
-- `tools/export_haas.py`：NeMo（CPU）で .nemo を encoder・decoder・joiner の ONNX に変換し、`models/` の配下に置く。予測ネットワークは KDA（LSTM ではない）なので、状態の入出力に注意する。
-- `OrtTdtEngine`：TDT の greedy 探索（トークンと継続フレーム数を予測して、フレームを飛ばす）。
-- WebUI の比較モード：1つの発話を、ロード済みの全モデルで認識して横に並べ、処理時間も表示する。比較のために話した音声を、正解テキスト付きで `testdata/` に保存する機能。
-- このフェーズの詳しい仕様は、フェーズ1が終わってから追記する。
+### フェーズ1.5：Haas-ja 対応と比較モード
+（2026-12-20 にユーザーと決定。事前確認の結果は `docs/progress/phase-1.5-haas-precheck.md`）
+
+#### モデルの追加
+- 自前の変換（`tools/export_haas.py`）と `OrtTdtEngine` は**作らない**。sherpa-onnx 形式に変換済みの ONNX を取得し、既存の `sherpa-transducer` エンジンで `model_type = "nemo_transducer"` として読む。
+- models.toml のプリセットに、省略可能な項目を追加する：
+  - `model_type`（既定 `"transducer"`）、`feature_dim`（既定 80）
+  - `decoder`、`joiner`、`tokens`（既定は encoder と同じディレクトリの `decoder.onnx`・`joiner.onnx`・`tokens.txt`）
+- `revision` はコミットの SHA で固定する（変換版はタグがないため）。
+- 追加するプリセット：
+
+| id | 取得元 | 備考 |
+|---|---|---|
+| `haas-ja-v1-int8` | `csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8` | sherpa-onnx プロジェクトによる変換 |
+| `haas-ja-v1-fp32` | `csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0` | 同上。encoder の重みは `encoder.weights`（約2.4GB） |
+| `haas-ja-v1.5-int8` | `sakurasui/Haas-ja-v1.5-sherpa-onnx-int8` | 第三者による非公式の変換。`feature_dim = 128` |
+
+#### 複数のモデルのロード
+- 複数のモデルを同時にロードできるようにする。そのうち1つを**メインモデル**とし、音声入力・`/transcribe`・`/stream` はメインモデルで認識する。
+- 認識キューは1本のまま（モデルが複数でも、エンジンを同時に呼ばない）。
+- 管理 API：
+  - `POST /admin/models/{id}/load`：本文 `{"as":"primary"}`（既定）または `{"as":"additional"}`。
+    - primary：ロード済みならメインに切り替えるだけ。未ロードならロードしてメインにし、それまでのメインモデルはアンロードする。
+    - additional：メインを変えずに追加でロードする（メインがなければメインになる）。
+  - `POST /admin/models/{id}/unload`：指定したモデルをアンロードする（メインをアンロードしたら、残りのうち最も古いものがメインになる）。
+  - `POST /admin/models/unload`：すべてアンロードする。
+  - `GET /admin/models` の各モデルに `primary`（真偽値）を追加する。
+- メインモデルが変わったら `model_changed`、ロード済みのモデルがなくなったら `model_not_loaded` を送る。
+- `state.json` にメインモデルと追加でロードしたモデルを保存し、起動時に両方を自動でロードする。
+- `/status` に `loaded`（ロード済みのモデルの一覧）を追加する。
+
+#### 比較モード
+- WebSocket `/stream` の `start` に `"compare": true` を付けると、各発話をロード済みの全モデルで認識し、`final` の代わりに次のイベントを返す：
+  ```jsonc
+  {"type":"compare","utt_id":12,"audio_ms":2350,
+   "results":[{"model":"kanaria-v1-q8","text":"…","raw_text":"…","decode_ms":41}, …]}   // メインモデルが先頭
+  ```
+  失敗したモデルは `{"model":"…","error":"…"}` とする。比較の結果は認識履歴に入れない。
+- サーバは比較した発話の音声を、直近の 20 件までメモリに保持する。
+- `POST /admin/compare/{utt_id}/save`（本文 `{"reference":"正解テキスト"}`）で、その音声と正解テキストを `<home>/testdata/<日時>-<utt_id>.wav` と `.txt` に保存する（`koe bench <home>/testdata` でそのまま測れる形）。
+- WebUI に「比較」タブを追加する：
+  - 読み上げる文（正解テキスト）の入力欄、録音（vad / ptt）、モデルごとの結果を横に並べた表（テキスト、処理時間、RTF、正解があれば CER の strict / flex）。
+  - 「testdata に保存」ボタン（正解テキストが空なら保存できない）。
+- モデルタブに、モデルごとの「メインにする」「追加でロード」「アンロード」と、メインの表示を追加する。
 
 ### フェーズ2：サーバ側での録音と FusenRust 連携
 - 12章の実装（マイクとループバック。Linux から先に作り、Windows はビルドして動作を確認）。
@@ -367,4 +406,4 @@ koe install-service               systemd のユーザーユニットを作る�
 | silero_vad.onnx の取得元 URL | フェーズ0 |
 | FusenRust のトークン形式とヘッダー名 | フェーズ1の開始時 |
 | cpal 0.18 で Linux の `.monitor` ソースを開けるか | フェーズ2の開始時 |
-| Haas-ja の ONNX 変換と、KDA の状態の扱い | フェーズ1.5 |
+| Haas-ja の ONNX 変換と、KDA の状態の扱い | 解決済み（sherpa-onnx 形式の変換版を使う） |

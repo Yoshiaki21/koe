@@ -24,7 +24,8 @@ pub fn router(st: AppState) -> Router {
     let admin_protected = Router::new()
         .route("/models", get(admin::list_models))
         .route("/models/{id}/load", post(admin::load_model))
-        .route("/models/unload", post(admin::unload_model))
+        .route("/models/unload", post(admin::unload_all))
+        .route("/models/{id}/unload", post(admin::unload_model))
         .route("/models/{id}/download/cancel", post(admin::cancel_download))
         .route("/tokens", get(admin::list_tokens).post(admin::create_token))
         .route("/tokens/{id}", delete(admin::revoke_token))
@@ -32,6 +33,7 @@ pub fn router(st: AppState) -> Router {
         .route("/password", put(admin::set_password))
         .route("/events", get(admin::events))
         .route("/history", get(admin::history))
+        .route("/compare/{utt_id}/save", post(admin::save_compare))
         .route_layer(from_fn_with_state(st.clone(), api::admin_guard));
 
     let admin_open = Router::new()
@@ -60,11 +62,7 @@ pub async fn serve(home: Home, log_level: &str) -> anyhow::Result<()> {
         .context("server.bind / server.port が正しくありません")?;
     let st = Inner::new(home, cfg, ring)?;
 
-    if let Some(id) = models::autoload_target(&st)
-        && let Err(e) = models::start_load(&st, &id)
-    {
-        tracing::warn!("モデル {id} を自動でロードできません: {}", e.message);
-    }
+    models::spawn_autoload(&st);
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

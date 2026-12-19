@@ -13,14 +13,16 @@ use crate::paths::Home;
 pub struct SherpaTransducerEngine {
     id: String,
     recognizer: OfflineRecognizer,
+    /// 発話の前後に足す無音のサンプル数
+    pad: usize,
 }
 
 impl SherpaTransducerEngine {
     pub fn new(home: &Home, preset: &ModelPreset, num_threads: i32) -> Result<Self, EngineError> {
         let encoder = preset.file_path(home, &preset.encoder);
-        let decoder = preset.sibling(home, "decoder.onnx");
-        let joiner = preset.sibling(home, "joiner.onnx");
-        let tokens = preset.sibling(home, "tokens.txt");
+        let decoder = preset.part_path(home, &preset.decoder, "decoder.onnx");
+        let joiner = preset.part_path(home, &preset.joiner, "joiner.onnx");
+        let tokens = preset.part_path(home, &preset.tokens, "tokens.txt");
         for p in [&encoder, &decoder, &joiner, &tokens] {
             if !p.is_file() {
                 return Err(EngineError::MissingFile(p.display().to_string()));
@@ -34,8 +36,9 @@ impl SherpaTransducerEngine {
             joiner: Some(path_str(&joiner)),
         };
         config.model_config.tokens = Some(path_str(&tokens));
-        // icefall 形式の stateless transducer として扱う
-        config.model_config.model_type = Some("transducer".into());
+        // Kanaria は icefall 形式（transducer）、Haas は NeMo の TDT（nemo_transducer）
+        config.model_config.model_type = Some(preset.model_type.clone());
+        config.feat_config.feature_dim = preset.feature_dim;
         config.model_config.num_threads = num_threads;
         config.model_config.provider = Some("cpu".into());
         config.decoding_method = Some("greedy_search".into());
@@ -46,6 +49,7 @@ impl SherpaTransducerEngine {
         Ok(Self {
             id: preset.id.clone(),
             recognizer,
+            pad: preset.pad_ms as usize * SAMPLE_RATE as usize / 1000,
         })
     }
 }
@@ -62,13 +66,20 @@ impl AsrEngine for SherpaTransducerEngine {
     fn transcribe(&self, samples: &[f32]) -> Result<Transcript, EngineError> {
         let start = Instant::now();
         let stream = self.recognizer.create_stream();
-        stream.accept_waveform(SAMPLE_RATE as i32, samples);
+        if self.pad > 0 {
+            let mut padded = vec![0.0f32; self.pad];
+            padded.extend_from_slice(samples);
+            padded.resize(padded.len() + self.pad, 0.0);
+            stream.accept_waveform(SAMPLE_RATE as i32, &padded);
+        } else {
+            stream.accept_waveform(SAMPLE_RATE as i32, samples);
+        }
         self.recognizer.decode(&stream);
         let result = stream
             .get_result()
             .ok_or_else(|| EngineError::Decode("結果を取得できませんでした".into()))?;
         Ok(Transcript {
-            // Kanaria の語彙は "▁" を空白として使う（公式 recognize.py と同じ扱い）
+            // 語彙の "▁" は空白として扱う（Kanaria 公式の recognize.py と同じ扱い）
             text: result.text.replace('▁', " ").trim().to_string(),
             decode_ms: start.elapsed().as_millis() as u64,
         })

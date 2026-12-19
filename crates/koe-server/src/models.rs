@@ -11,16 +11,19 @@ use crate::state::{AdminEvent, AppState, ClientEvent};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StateFile {
-    /// 最後にロードしたモデル
+    /// メインモデル（最後にロードしたもの）
     last_model: Option<String>,
+    /// 追加でロードしていたモデル
+    #[serde(default)]
+    additional: Vec<String>,
 }
 
 fn state_path(st: &AppState) -> std::path::PathBuf {
     st.home.data_dir().join("state.json")
 }
 
-/// 起動時に自動でロードするモデル（state.json の値を優先）
-pub fn autoload_target(st: &AppState) -> Option<String> {
+/// 起動時に自動でロードするモデル：(メイン, 追加分)。メインは state.json の値を優先
+pub fn autoload_targets(st: &AppState) -> Option<(String, Vec<String>)> {
     let cfg = st.config();
     if !cfg.model.autoload {
         return None;
@@ -28,14 +31,45 @@ pub fn autoload_target(st: &AppState) -> Option<String> {
     let saved = std::fs::read(state_path(st))
         .ok()
         .and_then(|b| serde_json::from_slice::<StateFile>(&b).ok())
-        .and_then(|s| s.last_model);
-    Some(saved.unwrap_or(cfg.model.active))
+        .unwrap_or_default();
+    let primary = saved.last_model.unwrap_or(cfg.model.active);
+    let additional = saved
+        .additional
+        .into_iter()
+        .filter(|id| id != &primary)
+        .collect();
+    Some((primary, additional))
 }
 
-fn save_last_model(st: &AppState, id: &str) {
-    let s = StateFile {
-        last_model: Some(id.to_string()),
+/// 起動時の自動ロード（メイン → 追加分の順に、1つずつ）
+pub fn spawn_autoload(st: &AppState) {
+    let Some((primary, additional)) = autoload_targets(st) else {
+        return;
     };
+    let st = st.clone();
+    tokio::spawn(async move {
+        for (id, as_primary) in
+            std::iter::once((primary, true)).chain(additional.into_iter().map(|id| (id, false)))
+        {
+            match begin(&st, &id) {
+                Ok(preset) => run_load(&st, preset, as_primary).await,
+                Err(e) => tracing::warn!("モデル {id} を自動でロードできません: {}", e.message),
+            }
+        }
+    });
+}
+
+/// ロード済みのモデルの状態を state.json に保存する
+fn save_state(st: &AppState) {
+    let loaded = st.queue.loaded_models();
+    let s = StateFile {
+        last_model: loaded.first().cloned(),
+        additional: loaded.into_iter().skip(1).collect(),
+    };
+    // 全部アンロードしたときは、最後のメインを残す（次回の起動でロードする）
+    if s.last_model.is_none() {
+        return;
+    }
     let res = serde_json::to_vec_pretty(&s)
         .map_err(anyhow::Error::from)
         .and_then(|b| std::fs::write(state_path(st), b).map_err(Into::into));
@@ -54,6 +88,8 @@ pub struct ModelView {
     pub files: Vec<String>,
     /// not_downloaded / downloading / downloaded / loading / loaded
     pub state: &'static str,
+    /// メインモデルか
+    pub primary: bool,
     pub received: Option<u64>,
     pub total: Option<u64>,
     pub error: Option<String>,
@@ -63,13 +99,13 @@ pub struct ModelView {
 
 pub fn list(st: &AppState) -> Result<Vec<ModelView>, ApiError> {
     let presets = models::load_presets(&st.home).map_err(|e| ApiError::internal(e.to_string()))?;
-    let loaded = st.queue.current_model();
+    let primary = st.queue.current_model();
     let rt = st.models.lock().unwrap_or_else(|e| e.into_inner());
     Ok(presets
         .into_iter()
         .map(|p| {
             let dl = rt.downloads.get(&p.id);
-            let state = if loaded.as_deref() == Some(p.id.as_str()) {
+            let state = if st.queue.is_loaded(&p.id) {
                 "loaded"
             } else if rt.loading.as_deref() == Some(p.id.as_str()) {
                 "loading"
@@ -88,6 +124,7 @@ pub fn list(st: &AppState) -> Result<Vec<ModelView>, ApiError> {
                 .sum();
             ModelView {
                 state,
+                primary: primary.as_deref() == Some(p.id.as_str()),
                 received: dl.map(|d| d.1),
                 total: dl.map(|d| d.2),
                 error: rt.errors.get(&p.id).cloned(),
@@ -107,8 +144,30 @@ fn notify(st: &AppState) {
     let _ = st.admin_events.send(AdminEvent::Models);
 }
 
-/// 指定したモデルをロードする。手元にファイルがなければ取得してからロードする（バックグラウンドで実行）
-pub fn start_load(st: &AppState, id: &str) -> Result<(), ApiError> {
+/// 指定したモデルをロードする。手元にファイルがなければ取得してからロードする（バックグラウンドで実行）。
+/// `primary` なら、ロード後にメインにし、それまでのメインはアンロードする。
+/// すでにロード済みなら、`primary` のときはメインに切り替えるだけ。
+pub fn start_load(st: &AppState, id: &str, primary: bool) -> Result<(), ApiError> {
+    if st.queue.is_loaded(id) {
+        if primary && st.queue.current_model().as_deref() != Some(id) {
+            st.queue.set_primary(id);
+            tracing::info!("メインモデルを {id} に切り替えました");
+            save_state(st);
+            let _ = st
+                .client_events
+                .send(ClientEvent::ModelChanged(id.to_string()));
+            notify(st);
+        }
+        return Ok(());
+    }
+    let preset = begin(st, id)?;
+    let st = st.clone();
+    tokio::spawn(async move { run_load(&st, preset, primary).await });
+    Ok(())
+}
+
+/// ロードを始められるか確かめ、取得中・ロード中の印を付ける
+fn begin(st: &AppState, id: &str) -> Result<models::ModelPreset, ApiError> {
     let preset =
         models::find_preset(&st.home, id).map_err(|e| ApiError::not_found(e.to_string()))?;
     {
@@ -130,28 +189,32 @@ pub fn start_load(st: &AppState, id: &str) -> Result<(), ApiError> {
         }
     }
     notify(st);
-    let st = st.clone();
-    tokio::spawn(async move {
-        if let Err(msg) = load_task(&st, &preset).await {
-            tracing::warn!("モデル {} を使えませんでした: {msg}", preset.id);
-            let mut rt = st.models.lock().unwrap_or_else(|e| e.into_inner());
-            rt.downloads.remove(&preset.id);
-            if rt.loading.as_deref() == Some(preset.id.as_str()) {
-                rt.loading = None;
-            }
-            rt.errors.insert(preset.id.clone(), msg.clone());
-            drop(rt);
-            let _ = st.admin_events.send(AdminEvent::ModelError {
-                model: preset.id.clone(),
-                message: msg,
-            });
-        }
-        notify(&st);
-    });
-    Ok(())
+    Ok(preset)
 }
 
-async fn load_task(st: &AppState, preset: &models::ModelPreset) -> Result<(), String> {
+async fn run_load(st: &AppState, preset: models::ModelPreset, primary: bool) {
+    if let Err(msg) = load_task(st, &preset, primary).await {
+        tracing::warn!("モデル {} を使えませんでした: {msg}", preset.id);
+        let mut rt = st.models.lock().unwrap_or_else(|e| e.into_inner());
+        rt.downloads.remove(&preset.id);
+        if rt.loading.as_deref() == Some(preset.id.as_str()) {
+            rt.loading = None;
+        }
+        rt.errors.insert(preset.id.clone(), msg.clone());
+        drop(rt);
+        let _ = st.admin_events.send(AdminEvent::ModelError {
+            model: preset.id.clone(),
+            message: msg,
+        });
+    }
+    notify(st);
+}
+
+async fn load_task(
+    st: &AppState,
+    preset: &models::ModelPreset,
+    primary: bool,
+) -> Result<(), String> {
     let id = preset.id.clone();
     // 取得
     let cancel = st
@@ -219,24 +282,58 @@ async fn load_task(st: &AppState, preset: &models::ModelPreset) -> Result<(), St
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     // 処理中の発話は古いエンジンで終え、その後の発話から新しいエンジンを使う
-    st.queue.set_engine(Some(Arc::from(eng)));
+    let old_primary = st.queue.current_model();
+    st.queue.insert_engine(Arc::from(eng), primary);
     st.models.lock().unwrap_or_else(|e| e.into_inner()).loading = None;
     tracing::info!(
         "モデル {id} をロードしました（{} ms）",
         t.elapsed().as_millis()
     );
-    save_last_model(st, &id);
-    let _ = st.client_events.send(ClientEvent::ModelChanged(id));
+    let new_primary = st.queue.current_model();
+    if primary && let Some(old) = old_primary.as_deref().filter(|o| *o != id) {
+        // メインとしてロードしたときは、それまでのメインをアンロードする（メモリを空けるため）
+        st.queue.remove_engine(old);
+        tracing::info!("モデル {old} をアンロードしました");
+    }
+    save_state(st);
+    if new_primary != old_primary
+        && let Some(p) = new_primary
+    {
+        let _ = st.client_events.send(ClientEvent::ModelChanged(p));
+    }
     Ok(())
 }
 
-pub fn unload(st: &AppState) {
+/// すべてのモデルをアンロードする
+pub fn unload_all(st: &AppState) {
     if st.queue.current_model().is_some() {
-        st.queue.set_engine(None);
-        tracing::info!("モデルをアンロードしました");
+        st.queue.clear();
+        tracing::info!("すべてのモデルをアンロードしました");
         let _ = st.client_events.send(ClientEvent::ModelNotLoaded);
         notify(st);
     }
+}
+
+/// 指定したモデルをアンロードする。メインなら、残りのうち最も古いものがメインになる
+pub fn unload_one(st: &AppState, id: &str) -> Result<(), ApiError> {
+    let before = st.queue.current_model();
+    if !st.queue.remove_engine(id) {
+        return Err(ApiError::not_found("このモデルはロードされていません"));
+    }
+    tracing::info!("モデル {id} をアンロードしました");
+    let after = st.queue.current_model();
+    save_state(st);
+    match after {
+        None => {
+            let _ = st.client_events.send(ClientEvent::ModelNotLoaded);
+        }
+        Some(p) if before.as_deref() != Some(p.as_str()) => {
+            let _ = st.client_events.send(ClientEvent::ModelChanged(p));
+        }
+        _ => {}
+    }
+    notify(st);
+    Ok(())
 }
 
 pub fn cancel_download(st: &AppState, id: &str) -> Result<(), ApiError> {

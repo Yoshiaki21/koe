@@ -86,3 +86,9 @@ table.list td input[type=text] { width: 100%; }
 .kv dd { margin: 0; }
 .log { max-height: 360px; overflow: auto; font-size: 0.78rem; background: var(--bg); padding: 0.6rem; border-radius: 6px; margin: 0; white-space: pre-wrap; }
 .sticky { position: sticky; bottom: 0; background: var(--bg); padding: 0.6rem 0; }
+.badge.primary { background: var(--accent); color: var(--accent-fg); }
+td.actions { white-space: nowrap; }
+td.actions button { margin: 0.1rem 0.2rem 0.1rem 0; }
+.kv.detail { padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
+.kv.detail:last-child { border-bottom: none; }
+.cmp-text { font-size: 1rem; }

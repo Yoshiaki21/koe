@@ -11,6 +11,7 @@
   <h1>koe</h1>
   <nav id="tabs">
     <button data-tab="input" class="active">音声入力</button>
+    <button data-tab="compare">比較</button>
     <button data-tab="models">モデル</button>
     <button data-tab="tokens">トークン</button>
     <button data-tab="settings">設定</button>
@@ -63,6 +64,30 @@
     </div>
   </section>
 
+  <!-- 比較 -->
+  <section data-panel="compare" class="panel hidden">
+    <div class="card">
+      <label>読み上げる文（正解テキスト。各結果の CER の計算と testdata への保存に使います）
+        <textarea id="cmp-reference" rows="2" placeholder="例：ヤンバルクイナとの出会いは18歳の時だった。"></textarea>
+      </label>
+      <div class="controls" style="margin-top:0.8rem">
+        <button id="cmp-toggle" class="primary big">開始</button>
+        <label>モード
+          <select id="cmp-mode">
+            <option value="vad">自動で区切る（VAD）</option>
+            <option value="ptt">押している間だけ（Push-to-talk）</option>
+          </select>
+        </label>
+        <button id="cmp-ptt" class="big" disabled title="押している間だけ録音（入力欄の外ではスペースキーでも操作可）">押して話す</button>
+        <div class="meter"><div id="cmp-meter-bar"></div></div>
+        <span id="cmp-state" class="state idle">停止中</span>
+      </div>
+      <p id="cmp-models" class="muted"></p>
+      <p class="muted">結果と CER は置換ルールを適用した後のテキストです（置換前は結果にマウスを乗せると表示）。保存先は基準ディレクトリの testdata/ で、<code>koe bench testdata/</code> でそのまま測れます。</p>
+    </div>
+    <div id="cmp-results"></div>
+  </section>
+
   <!-- モデル -->
   <section data-panel="models" class="panel hidden">
     <div class="card">
@@ -71,10 +96,11 @@
         <thead><tr><th>名前</th><th>ID</th><th>状態</th><th>サイズ</th><th></th></tr></thead>
         <tbody id="model-rows"></tbody>
       </table>
-      <div class="row"><button id="unload">アンロード</button></div>
+      <div class="row"><button id="unload">すべてアンロード</button></div>
+      <p class="muted">「メインとしてロード」はそれまでのメインモデルと入れ替えます。「追加でロード」したモデルは比較タブで使えます（メモリはロードしたモデルの合計を使います）。</p>
     </div>
     <div class="card">
-      <h3>ロード中のモデル</h3>
+      <h3>ロード済みのモデル</h3>
       <div id="loaded-detail" class="muted">なし</div>
     </div>
   </section>

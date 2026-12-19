@@ -31,6 +31,32 @@ pub struct ModelPreset {
     pub revision: String,
     pub files: Vec<String>,
     pub encoder: String,
+    /// 省略時は encoder と同じディレクトリの decoder.onnx
+    #[serde(default)]
+    pub decoder: Option<String>,
+    /// 省略時は encoder と同じディレクトリの joiner.onnx
+    #[serde(default)]
+    pub joiner: Option<String>,
+    /// 省略時は encoder と同じディレクトリの tokens.txt
+    #[serde(default)]
+    pub tokens: Option<String>,
+    /// sherpa-onnx の model_type（Kanaria は "transducer"、Haas は "nemo_transducer"）
+    #[serde(default = "default_model_type")]
+    pub model_type: String,
+    /// 特徴量の次元（Kanaria は 80、Haas は 128）
+    #[serde(default = "default_feature_dim")]
+    pub feature_dim: i32,
+    /// 認識の前に、発話の前後へ足す無音の長さ（ms）。
+    /// Haas-ja v1.0 は発話の直前の無音が短いと最初の語を落とすため（フェーズ1.5で確認）
+    #[serde(default)]
+    pub pad_ms: u32,
+}
+
+fn default_model_type() -> String {
+    "transducer".into()
+}
+fn default_feature_dim() -> i32 {
+    80
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +85,14 @@ impl ModelPreset {
     pub fn sibling(&self, home: &Home, name: &str) -> PathBuf {
         let enc = self.file_path(home, &self.encoder);
         enc.parent().unwrap_or(Path::new(".")).join(name)
+    }
+
+    /// 指定があればそのファイル、なければ encoder と同じディレクトリの既定の名前
+    pub fn part_path(&self, home: &Home, explicit: &Option<String>, default_name: &str) -> PathBuf {
+        match explicit {
+            Some(rel) => self.file_path(home, rel),
+            None => self.sibling(home, default_name),
+        }
     }
 
     /// 必要なファイルがすべて手元にあるか
@@ -96,7 +130,22 @@ mod tests {
     #[test]
     fn default_presets_parse() {
         let m: ModelsFile = toml::from_str(DEFAULT_MODELS_TOML).unwrap();
-        assert_eq!(m.model.len(), 2);
         assert_eq!(m.model[0].id, "kanaria-v1-q8");
+        assert_eq!(m.model[0].model_type, "transducer");
+        assert_eq!(m.model[0].feature_dim, 80);
+        let ids: Vec<&str> = m.model.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids.len(), 5);
+        // id の重複がない
+        let mut uniq = ids.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len());
+        for p in &m.model {
+            // encoder などは files に含まれている
+            assert!(p.files.contains(&p.encoder), "{}", p.id);
+            for f in [&p.decoder, &p.joiner, &p.tokens].into_iter().flatten() {
+                assert!(p.files.contains(f), "{} {f}", p.id);
+            }
+        }
     }
 }
