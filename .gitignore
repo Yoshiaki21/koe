@@ -1,0 +1,9 @@
+/target/
+# 実行時に生成されるもの（ポータブル構成。コミットしない）
+models/
+data/
+logs/
+config.toml
+testdata/*
+!testdata/.gitkeep
+!testdata/README.md

@@ -1,0 +1,22 @@
+# モデルのプリセット（バイナリに埋め込む既定値）。
+# 実行ファイルと同じ場所に models.toml があれば、そちらで上書きする。
+
+[[model]]
+id = "kanaria-v1-q8"
+name = "Kanaria v1.0（INT8）"
+engine = "sherpa-transducer"
+repo = "Parakeet-Inc/kanaria"
+revision = "v1.0"
+files = ["onnx/v1_0/encoder.q8.onnx", "onnx/v1_0/decoder.onnx", "onnx/v1_0/joiner.onnx",
+         "onnx/v1_0/tokens.txt", "onnx/v1_0/model.json"]
+encoder = "onnx/v1_0/encoder.q8.onnx"
+
+[[model]]
+id = "kanaria-v1-fp32"
+name = "Kanaria v1.0（FP32）"
+engine = "sherpa-transducer"
+repo = "Parakeet-Inc/kanaria"
+revision = "v1.0"
+files = ["onnx/v1_0/encoder.onnx", "onnx/v1_0/decoder.onnx", "onnx/v1_0/joiner.onnx",
+         "onnx/v1_0/tokens.txt", "onnx/v1_0/model.json"]
+encoder = "onnx/v1_0/encoder.onnx"

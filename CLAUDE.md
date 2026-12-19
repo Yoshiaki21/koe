@@ -32,48 +32,57 @@
 ## 構成
 
 ### 1. プロジェクト概要
-（何を作るソフトか、1〜3行で。決まり次第すぐ埋める）
+日本語音声認識モデル Kanaria を sherpa-onnx 経由で Rust から使う、ローカル動作の音声入力サーバ `koe`。WebUI と HTTP/WebSocket API を持つ。
 
-- 目的:
-- 想定ユーザー:
+- 目的: ローカルで高速・高精度な日本語音声入力。FusenRust など他アプリからも使う
+- 想定ユーザー: 個人（LAN 内まで。インターネット公開は対象外）
+- 仕様は `docs/SPEC.md`、作業ルールは `指示書.md`（フェーズ制・ポータブル構成・コーディング規約など。**作業前に必ず読む**）
+- 進捗報告は `docs/progress/phase-N.md`。フェーズの終わりにユーザーの確認を待つ
 
 ### 2. 技術スタック
-（決定した技術要素を都度追記。バージョンも明記）
-
-- 言語/フレームワーク:
-- DB:
-- 主要ライブラリ:
+- 言語/フレームワーク: Rust stable 1.100（edition 2024）、Cargo workspace（resolver 3）
+- DB: なし（`data/` 配下の JSON ファイル）
+- 主要ライブラリ: sherpa-onnx 2.0.4（静的リンク。ビルド済みライブラリは `target/sherpa-onnx-prebuilt/` にキャッシュ）、tokio 1.54、reqwest 0.13（rustls）、clap 4.6、hound 3.5、toml 1.2、thiserror 2 / anyhow 1、tracing
+- 認識エンジン: `sherpa-transducer`（フェーズ0で Kanaria をメタデータ追加なしで読めると確認）
 
 ### 3. ディレクトリ構造 / Critical Paths（最重要）
-（「〇〇をしたいときはここを見る」の対応表。ファイルが増えるたびに更新）
 
 | やりたいこと | 場所 |
 |---|---|
-| （例）新しいコマンドを追加する | `src/commands/` |
-| （例）設定値を変更する | `config/settings.json` |
+| CLI のサブコマンドを追加・変更する | `crates/koe-server/src/main.rs` |
+| モデルのプリセットを変更する | `crates/koe-core/models.toml`（バイナリに埋め込み。`<home>/models.toml` で上書き可） |
+| モデル・VAD のファイルの置き場所や URL | `crates/koe-core/src/models.rs` |
+| ダウンロード処理 | `crates/koe-core/src/download.rs` |
+| 認識エンジンを追加する | `crates/koe-core/src/engine/`（`AsrEngine` trait と `create_engine`） |
+| wav 読み込み・リサンプリング・`AudioSource` | `crates/koe-core/src/audio.rs` |
+| 基準ディレクトリ（config/models/data/logs の場所） | `crates/koe-core/src/paths.rs` |
+| 他アプリ用クライアント | `crates/koe-client/`（フェーズ2で実装） |
+| WebUI の静的ファイル | `web/`（フェーズ1で実装） |
+| bench 用音声 | `testdata/`（音声は git 管理外） |
 
 ### 4. 設計方針・規約
-（命名規則、レイヤー分離の考え方、避けているパターンなど）
-
--
+- 実行時のファイルはすべて `Home`（実行ファイルの親 or `--home`）配下。他の場所に書かない（ポータブル構成のため）
+- 認識は同期 API。呼び出し側が `spawn_blocking` する（tokio ランタイムを止めないため）
+- Kanaria の出力の `▁` は空白に置換して trim（公式 recognize.py と同じ扱い）
+- 推論スレッド数の既定は 4（フェーズ0の計測で 4 以上はほぼ頭打ち）
 
 ### 5. よく使うコマンド
-（ビルド、テスト、起動などの決まり文句）
 
 ```bash
-# 例
-npm run dev
+cargo build --release
+./target/release/koe --home <dir> download kanaria-v1-q8
+./target/release/koe --home <dir> transcribe a.wav [--model kanaria-v1-fp32] [--threads 4]
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
+- 開発中のモデル置き場は `--home` でリポジトリ外を指定すると、`target/release/` にモデルが溜まらない
 
 ### 6. 既知の制約・注意点
-（ハマりやすい点、あえてやっていないことなど）
-
--
+- Kanaria は長い発話（数十秒）だと後半の句読点が消える。短く区切るほうがよい
+- 数字は漢数字、英字は小文字半角で出る（CER 計測時の表記揺れに注意）
+- reqwest の既定 TLS は aws-lc-rs。Windows ビルドで cmake/NASM が要る可能性（未確認）
 
 ### 7. 変更履歴（任意）
-（大きな方針転換があった場合のみ、日付と概要を1行で）
-
--
+- 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer を提案（ユーザー確認待ち）。SPEC.md を docs/ に移動
 
 ---
 
