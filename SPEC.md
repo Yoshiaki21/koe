@@ -1,0 +1,370 @@
+# koe 仕様書
+
+最終更新：2026-12-19（チャットで仕様を確定した時点の版）
+
+---
+
+## 1. 目的と範囲
+- 日本語の音声入力を、ローカルで高速かつ高精度に行うためのサーバ `koe` を作る。
+- 認識エンジンは **Kanaria v1.0**（Parakeet-Inc、RNN-T、約2.6億パラメータ、Apache-2.0）。推論は **sherpa-onnx** の CPU 推論で行う。
+- 操作は **ブラウザの WebUI** から行う。音声入力、モデル管理、トークン管理、設定をすべて WebUI でできるようにする。
+- **HTTP/WebSocket API** を公開し、FusenRust などの他アプリから音声入力を使えるようにする。
+- 個人利用で、LAN 内からの利用までを想定する。インターネットへの公開は対象外。
+
+### 対象外（保留）
+- IME 経由での入力（どのアプリにも直接入力できる方式）
+- 話している途中の文字を表示する逐次表示（Kanaria は発話をまとめて認識する方式のため）
+
+---
+
+## 2. 用語
+| 用語 | 意味 |
+|---|---|
+| 発話（utterance） | VAD または Push-to-talk で区切られた、1回分の音声区間 |
+| セッション | 1つのクライアントが録音を開始してから停止するまでの単位 |
+| クライアントトークン | 外部アプリが API を使うための Bearer トークン |
+| 管理者 | WebUI の管理機能（モデル、トークン、設定）を操作できる人 |
+| CER | 文字誤り率（Character Error Rate） |
+| RTF | 処理時間 ÷ 音声の長さ（Real-Time Factor） |
+
+---
+
+## 3. 対象環境
+- 第一の対象：CachyOS（KDE Plasma、Wayland、PipeWire）、x86_64。
+- 第二の対象：Windows 11 x64。同じコードからビルドして動くこと。
+- ブラウザ：Chromium 系と Firefox の最新版。
+- GPU は使わない（CPU 推論。Kanaria の CPU 版 RTF は約0.016）。
+
+---
+
+## 4. 全体構成
+
+### 4.1 Cargo workspace
+```
+koe/
+├─ Cargo.toml              # workspace
+├─ crates/
+│  ├─ koe-core/            # エンジン、パイプライン、モデル管理、後処理、音声入力元の抽象化
+│  ├─ koe-server/          # バイナリ名 koe。axum サーバ、CLI、WebUI 埋め込み、認証
+│  └─ koe-client/          # 他アプリ用の薄いクライアント（フェーズ2で本実装。フェーズ1では空でよい）
+├─ web/                    # WebUI の静的ファイル（素の HTML/JS/CSS。ビルド工程なし）
+├─ tools/                  # 補助スクリプト（フェーズ1.5で export_haas.py など）
+├─ testdata/               # bench 用の音声（git の管理対象外）
+└─ docs/
+```
+
+### 4.2 主要な trait（koe-core）
+```rust
+/// 認識エンジン。モデルごとに実装する（Kanaria/sherpa-onnx、将来は Haas/ort など）
+pub trait AsrEngine: Send + Sync {
+    fn id(&self) -> &str;                       // 例："kanaria-v1-q8"
+    fn sample_rate(&self) -> u32;               // 16000
+    /// 1発話分の 16kHz モノラル f32 音声を認識する（同期処理。呼び出し側が spawn_blocking する）
+    fn transcribe(&self, samples: &[f32]) -> Result<Transcript, EngineError>;
+}
+
+pub struct Transcript {
+    pub text: String,       // エンジンが出力した生のテキスト
+    pub decode_ms: u64,
+}
+
+/// 音声の入力元。OS ごとの差はこの実装の中に閉じ込める
+pub trait AudioSource: Send {
+    fn start(&mut self, sink: AudioSink) -> Result<(), AudioError>;   // 16kHz モノラル f32 を sink へ流す
+    fn stop(&mut self) -> Result<(), AudioError>;
+}
+```
+- フェーズ1の `AudioSource` 実装は `WsSource`（ブラウザから WebSocket で受け取る）だけ。
+- フェーズ2で `CpalMicSource` と `LoopbackSource` を追加する（12章）。
+- サンプリングレートの変換は `koe-core` の共通関数で行う（入力元がどのレートでも 16kHz に変換する）。
+
+### 4.3 処理の流れ
+```
+AudioSource → [リサンプリング] → VAD（silero） → 発話バッファ → 認識キュー → AsrEngine
+                                                                     ↓
+                                     後処理（置換ルール） → イベントの送信（WebSocket / REST の応答）
+```
+- 認識キューは1本だけで、FIFO で1発話ずつ処理する（エンジンを複数のスレッドから同時に呼ばない）。
+- 複数のセッションが同時にあってもよい。各セッションの発話は、同じキューに順番に入る。
+
+---
+
+## 5. ディレクトリ構成（ポータブル）
+実行ファイルの場所を基準にする。`std::env::current_exe()` の親ディレクトリを使い、`--home <dir>` オプションで変更できるようにする。
+
+```
+koe/                      ← 任意の場所（Windows では書き込み可能な場所。例：D:\tools\koe）
+├─ koe(.exe)
+├─ config.toml            ← 初回起動時に既定値で生成する
+├─ models/
+│  ├─ Parakeet-Inc/kanaria/<revision>/onnx/v1_0/...
+│  └─ vad/silero_vad.onnx
+├─ data/
+│  ├─ tokens.json         ← クライアントトークン（ハッシュ化して保存）
+│  ├─ admin.json          ← 管理用パスワードのハッシュ
+│  ├─ state.json          ← 最後にロードしたモデルなど
+│  ├─ history.jsonl       ← 有効にしたときだけ作る
+│  └─ recordings/         ← デバッグ用の録音。有効にしたときだけ作る
+└─ logs/koe.log           ← 日ごとにローテーション
+```
+
+---
+
+## 6. 設定
+
+### 6.1 config.toml（既定値）
+WebUI で変更した内容は `toml_edit` で書き戻し、手で書いたコメントを消さない。
+```toml
+[server]
+bind = "127.0.0.1"       # LAN からも使うなら "0.0.0.0"
+port = 18790
+
+[model]
+active = "kanaria-v1-q8" # 起動時にロードするモデル（state.json の値を優先）
+autoload = true
+
+[vad]
+threshold = 0.5
+min_silence_ms = 500     # この長さの無音で発話の終わりとみなす
+min_speech_ms = 250      # これより短い発話は捨てる
+max_utterance_sec = 30   # これを超えたら強制的に区切る（Kanaria の入力上限は約60秒）
+pre_roll_ms = 200        # 発話の始まりの前に含める音声
+
+[postprocess]
+replacements = [         # 上から順に適用する。regex = true なら正規表現として扱う
+  # { from = "くろーど", to = "Claude", regex = false },
+]
+
+[browser_audio]          # WebUI からマイクを取得するときの既定値（WebUI で切り替え可能）
+echo_cancellation = false
+noise_suppression = true
+auto_gain_control = true
+
+[debug]
+save_history = false
+save_recordings = false
+log_transcripts = false
+
+[auth]
+allow_localhost_without_login = true
+```
+
+### 6.2 models.toml（モデルのプリセット。バイナリに既定値を埋め込み、実行ファイルと同じ場所にあればそちらで上書き）
+```toml
+[[model]]
+id = "kanaria-v1-q8"
+name = "Kanaria v1.0（INT8）"
+engine = "sherpa-transducer"   # フェーズ0の結果によっては "ort-rnnt"
+repo = "Parakeet-Inc/kanaria"
+revision = "v1.0"
+files = ["onnx/v1_0/encoder.q8.onnx", "onnx/v1_0/decoder.onnx", "onnx/v1_0/joiner.onnx",
+         "onnx/v1_0/tokens.txt", "onnx/v1_0/model.json"]
+encoder = "onnx/v1_0/encoder.q8.onnx"
+
+[[model]]
+id = "kanaria-v1-fp32"
+name = "Kanaria v1.0（FP32）"
+engine = "sherpa-transducer"
+repo = "Parakeet-Inc/kanaria"
+revision = "v1.0"
+files = ["onnx/v1_0/encoder.onnx", "onnx/v1_0/decoder.onnx", "onnx/v1_0/joiner.onnx",
+         "onnx/v1_0/tokens.txt", "onnx/v1_0/model.json"]
+encoder = "onnx/v1_0/encoder.onnx"
+```
+- revision `v1.0` は、モデルカードにある `hf download Parakeet-Inc/kanaria --revision v1.0` に合わせている。実在するかは実装時に確認すること。
+
+---
+
+## 7. モデル管理
+- **指定したモデルをロードする。手元にファイルがなければ、ダウンロードしてからロードする**（Irodori-TTS と同じ方式）。
+- ダウンロードは `reqwest` で `https://huggingface.co/{repo}/resolve/{revision}/{path}` から直接取得する。Hugging Face のキャッシュディレクトリは使わない。
+  - 保存先は `models/{repo}/{revision}/{path}`。
+  - `*.part` に書き込み、完了したら rename する（壊れたファイルを残さない）。
+  - 進捗（受信バイト数／全体のバイト数）を WebUI に送る（SSE）。
+  - ダウンロードを中断できるようにする。
+- VAD のモデル（silero_vad.onnx）も、同じ仕組みで初回に取得する（取得元は sherpa-onnx 公式の配布先。URL は実装時に確認）。
+- ロード、アンロード、切り替えは WebUI（管理者）からだけ行う。**外部クライアントからモデルは指定できない。**
+- 切り替えたときは、処理中の発話を終えてから差し替え、接続中のクライアントに `model_changed` を通知する。
+- 起動したときは `state.json` にある最後のモデルを自動でロードする（`autoload = true` の場合）。
+- モデルがロードされていない間、API は 503 を返し、WebSocket には `model_not_loaded` を送る。
+
+---
+
+## 8. 音声パイプライン
+- サーバ内部の音声形式：16kHz・モノラル・f32。
+- 外部から受け取る形式：16kHz・モノラル・s16le（推奨）または f32le。`start` メッセージで指定する。16kHz 以外を受け取った場合はサーバで変換する。
+- 2つの操作モード：
+  - **vad**：録音している間、VAD で自動的に発話を区切り、発話ごとに結果を返す。
+  - **ptt**（Push-to-talk）：クライアントが `flush` を送るまでの音声を1発話として扱う。VAD は無音を削るためだけに使う。
+- 発話が `max_utterance_sec` を超えたら、その時点で区切って認識し、続きは次の発話として扱う。
+
+---
+
+## 9. 認識エンジン
+- フェーズ1の実装：`SherpaTransducerEngine`（sherpa-onnx の Rust crate で OfflineRecognizer を transducer 設定で使う）。
+- フェーズ0で sherpa-onnx が Kanaria を読めなかった場合の代わり：`OrtRnntEngine`（`ort` crate で encoder・decoder・joiner を直接呼び、RNN-T の greedy 探索を Rust で書く。特徴量の抽出は `model.json` の前処理の仕様に従う）。
+- フェーズ1.5で `OrtTdtEngine`（Haas-ja-v1.0 用）を追加する。`ort` を使う部分は共通化しておく。
+
+---
+
+## 10. 後処理
+- 置換ルール（`[postprocess].replacements`）を上から順に適用する。WebUI で編集できる。
+- 句読点の自動付与はフェーズ1では行わない。フェーズ0で Kanaria の出力に句読点が含まれるかを調べ、報告すること。
+- イベントには、後処理する前の `raw_text` と後処理した後の `text` の両方を含める。
+
+---
+
+## 11. API
+
+### 11.1 共通
+- ベースパス：`/api/v1`
+- 認証（13章）：
+  - クライアント API：FusenRust と同じ形式のトークン認証（例：`Authorization: Bearer <token>`。正確な形式は FusenRust の実装に合わせる）。
+  - ブラウザは WebSocket にヘッダーを付けられないため、`?token=` のクエリパラメータも受け付ける。WebUI は同じオリジンのセッション Cookie で認証する。
+  - localhost からのアクセスで `allow_localhost_without_login = true` の場合は、認証を省略する。
+- エラーは `{"error": {"code": "model_not_loaded", "message": "…"}}` の形で返す。
+
+### 11.2 クライアント API
+| メソッド | パス | 認証 | 内容 |
+|---|---|---|---|
+| GET | `/health` | 不要 | `{"status":"ok"}` |
+| GET | `/status` | トークン | バージョン、ロード中のモデル、キューの長さ |
+| POST | `/transcribe` | トークン | wav ファイル（`audio/wav`）を送ると、1発話として認識して `final` と同じ形の JSON を返す |
+| WS | `/stream` | トークン | 音声を送ると、認識イベントが返る（11.3） |
+
+### 11.3 WebSocket `/api/v1/stream`
+クライアントからサーバへ：
+```jsonc
+{"type":"start","sample_rate":16000,"format":"s16le","mode":"vad"}   // mode: "vad" | "ptt"
+// その後、バイナリフレームで PCM を送る（100ms 程度ごとを推奨）
+{"type":"flush"}   // ptt モード：ここまでを1発話として認識する
+{"type":"stop"}    // セッションを終了する（残っている音声は認識してから閉じる）
+```
+サーバからクライアントへ：
+```jsonc
+{"type":"ready","model":"kanaria-v1-q8"}
+{"type":"speech_start","utt_id":12}
+{"type":"speech_end","utt_id":12,"audio_ms":2350}
+{"type":"final","utt_id":12,"text":"…","raw_text":"…","model":"kanaria-v1-q8","audio_ms":2350,"decode_ms":41}
+{"type":"model_changed","model":"…"}
+{"type":"model_not_loaded"}
+{"type":"error","code":"…","message":"…"}
+```
+
+### 11.4 管理 API（WebUI 用。管理者のセッションが必要）
+| メソッド | パス | 内容 |
+|---|---|---|
+| POST | `/admin/login`、`/admin/logout` | 管理用パスワードでログインする |
+| GET | `/admin/models` | プリセットの一覧と状態（未取得、取得中、取得済み、ロード中） |
+| POST | `/admin/models/{id}/load`、`/admin/models/unload` | ロードとアンロード（未取得ならダウンロードしてからロード） |
+| POST | `/admin/models/{id}/download/cancel` | ダウンロードの中断 |
+| GET | `/admin/tokens` | 名前、作成日時、最終使用日時の一覧（トークン本体は返さない） |
+| POST | `/admin/tokens` | `{"name":"…"}` で発行する。**応答にだけトークンの平文を含める**（1回だけ表示） |
+| DELETE | `/admin/tokens/{id}` | 無効化する |
+| GET/PUT | `/admin/config` | 設定の取得と更新（toml_edit で書き戻す） |
+| PUT | `/admin/password` | 管理用パスワードの設定・変更 |
+| GET | `/admin/events` | SSE。ダウンロードの進捗、モデルの状態変化、ログの抜粋 |
+| GET | `/admin/history` | 直近の認識履歴（メモリ上に最大200件） |
+
+---
+
+## 12. 音声の入力元（フェーズ2の内容。フェーズ1では構造だけ用意する）
+- `CpalMicSource`：cpal で PC のマイクを開く。
+- `LoopbackSource`：再生中の音声を録音する。
+  - Windows：WASAPI の出力デバイスを入力として開く（cpal はループバックモードに自動で切り替える）。DRM で保護された音声は録音できない。
+  - Linux：PipeWire または PulseAudio の `.monitor` ソースを開く。cpal 0.18 の `pulseaudio` または `pipewire` 機能で開けるかを、フェーズ2の最初に小さなプログラムで確認する。開けない場合は `pipewire` crate（stream.capture.sink）を使う。
+- デバイスは WebUI の設定タブで選ぶ（クライアントからは指定できない）。
+- サーバのマイクを使うセッションは、同時に1つまで。使用中にもう1つ要求が来たら 409 を返す。
+- フェーズ2の API の案：`POST /capture/start`、`POST /capture/stop`、`WS /capture/events`（返すイベントは 11.3 と同じ形）。
+
+---
+
+## 13. 認証
+- **クライアントトークン**：WebUI のトークンタブで、名前を付けて発行する。
+  - 平文は発行したときに1回だけ表示する。
+  - 保存するのは SHA-256 のハッシュと、作成日時・最終使用日時（`data/tokens.json`）。
+  - 比較は定数時間で行う。
+  - 形式（接頭辞、長さ、ヘッダー名）は FusenRust に合わせる。
+- **管理者**：パスワードは argon2 でハッシュ化して `data/admin.json` に保存する。ログインすると HttpOnly のセッション Cookie を発行する（セッションはメモリ上に保持し、再起動すると消える）。
+- **localhost**：`allow_localhost_without_login = true` の場合、localhost からのアクセスは管理者としてもクライアントとしても認証なしで通す。初回の設定はここから行う。
+- LAN から使う場合：管理用パスワードが未設定なら、LAN からの管理 API は拒否する。
+- クライアントトークンで管理 API を呼ぶことはできない。
+
+---
+
+## 14. WebUI
+- 素の HTML/JS/CSS を `web/` に置き、`rust-embed` でバイナリに埋め込む。表示は日本語だけ。
+- タブ構成：
+
+| タブ | 内容 |
+|---|---|
+| 音声入力 | 開始・停止ボタン、Push-to-talk ボタン（押している間だけ録音。スペースキーでも操作可）、モード切り替え（vad/ptt）、音量メーター、状態表示（待機、発話中、認識中）、**テキストエリア（結果をカーソル位置に挿入）**、全文コピーボタン、発話ごとの履歴（処理時間付き）、自動コピーのオン・オフ |
+| モデル | プリセットの一覧、状態、ダウンロードの進捗、ロード・アンロード・中断、ロード中のモデルの詳細 |
+| トークン | 発行（名前を入力）、一覧、無効化、発行直後の1回だけの表示とコピー |
+| 設定 | VAD のパラメータ、置換ルールの編集、ブラウザの音声処理（エコー除去、ノイズ抑制、自動音量調整）、bind とポート（再起動が必要と表示）、デバッグ用の設定、管理用パスワード。フェーズ2で入力デバイスの選択を追加 |
+| 状態 | バージョン、キューの長さ、直近の処理時間と RTF、ログの抜粋 |
+
+- ブラウザでの録音：`getUserMedia` → `AudioWorklet` で 16kHz の s16le に変換 → 約100ms ごとに WebSocket で送る。
+- WebUI 自身は同じオリジンのセッション（または localhost の場合は認証の省略）で API を使う。
+
+---
+
+## 15. CLI
+```
+koe [serve]                       サーバを起動する（既定）
+koe transcribe <wav> [--model ID] 1ファイルを認識して標準出力に出す
+koe bench <dir> [--model ID ...]  CER と RTF を測定して表で出す
+koe download <model-id>           モデルを取得するだけ
+koe install-service               systemd のユーザーユニットを作る（Linux のみ。唯一の例外的な書き込み先）
+共通オプション：--home <dir>（基準ディレクトリの変更）、--log-level
+```
+- `bench` の入力：`<dir>/*.wav` と、同じ名前の `*.txt`（正解テキスト）。
+- `bench` の出力：ファイルごとの CER と、全体の CER（**strict**：空白を除いて比較、**flex**：NFKC で正規化し、句読点と記号を除いて比較）、RTF の平均と中央値。Markdown の表と CSV（`data/bench/日時.csv`）。
+
+---
+
+## 16. フェーズ定義
+
+### フェーズ0：sherpa-onnx で Kanaria を読めるかの確認
+- workspace の骨組み、モデルのダウンロード（7章）、`koe transcribe` を作る。
+- **確認すること**：
+  1. sherpa-onnx の OfflineRecognizer（transducer）で Kanaria の encoder・decoder・joiner を読み込めるか。必要なメタデータが足りない場合、ONNX のメタデータを書き足すことで読めるか。
+  2. 公式の `recognize.py`（Python・ONNX Runtime）と同じ wav を認識させて、結果が一致するか。
+  3. 出力に句読点が含まれるか。漢字とかなの出方。
+  4. RTF（q8 と fp32）。
+- **完了条件**：`docs/progress/phase-0.md` に上の結果と、採用するエンジン（`sherpa-transducer` か `ort-rnnt`）の提案を書き、ユーザーの判断を得る。
+- テスト用の wav は、ユーザーが `testdata/` に用意する（短い文、長い文、専門用語を含む文。16kHz モノラル）。
+
+### フェーズ1：サーバ、WebUI、ブラウザからの音声入力
+- 4〜11章、13〜15章をすべて実装する（12章は trait と構造だけ）。
+- **完了条件**：
+  - ブラウザ（localhost）で話すと、発話ごとにテキストエリアに挿入される（vad と ptt の両方）。
+  - WebUI からモデルのダウンロード、ロード、切り替えができる。
+  - トークンを発行し、そのトークンで `/api/v1/transcribe` と `/api/v1/stream` を外部（curl と websocat など）から使える。トークンなしでは 401 になる。
+  - 設定の変更が `config.toml` に反映され、コメントが残っている。
+  - `koe bench testdata/` が動く。
+  - 実行ファイルのディレクトリ以外に、ファイルが作られていない。
+
+### フェーズ1.5：Haas-ja-v1.0 対応と比較モード
+- `tools/export_haas.py`：NeMo（CPU）で .nemo を encoder・decoder・joiner の ONNX に変換し、`models/` の配下に置く。予測ネットワークは KDA（LSTM ではない）なので、状態の入出力に注意する。
+- `OrtTdtEngine`：TDT の greedy 探索（トークンと継続フレーム数を予測して、フレームを飛ばす）。
+- WebUI の比較モード：1つの発話を、ロード済みの全モデルで認識して横に並べ、処理時間も表示する。比較のために話した音声を、正解テキスト付きで `testdata/` に保存する機能。
+- このフェーズの詳しい仕様は、フェーズ1が終わってから追記する。
+
+### フェーズ2：サーバ側での録音と FusenRust 連携
+- 12章の実装（マイクとループバック。Linux から先に作り、Windows はビルドして動作を確認）。
+- `koe-client` crate：トークン、録音の開始・停止、結果のストリームを扱う非同期クライアント。FusenRust が依存として使う。
+- 詳しい仕様は、フェーズ1.5が終わってから追記する。
+
+---
+
+## 17. 未確定事項と要確認事項
+| 項目 | いつ確認するか |
+|---|---|
+| Kanaria を sherpa-onnx で読めるか、メタデータの追加が必要か | フェーズ0 |
+| Kanaria の出力に句読点が含まれるか | フェーズ0 |
+| `revision = "v1.0"` が Hugging Face に実在するか | フェーズ0 |
+| silero_vad.onnx の取得元 URL | フェーズ0 |
+| FusenRust のトークン形式とヘッダー名 | フェーズ1の開始時 |
+| cpal 0.18 で Linux の `.monitor` ソースを開けるか | フェーズ2の開始時 |
+| Haas-ja の ONNX 変換と、KDA の状態の扱い | フェーズ1.5 |
