@@ -1,0 +1,15 @@
+# koe の前に置く https の中継（LAN 内だけ。証明書は Caddy の自前の認証局で発行する）
+{
+	# http→https の転送はしない（80 番を使わない）
+	auto_https disable_redirects
+	# コンテナの中で OS に認証局を入れようとしない
+	skip_install_trust
+}
+
+https://{$KOE_HOST}:{$KOE_HTTPS_PORT} {
+	tls internal
+	reverse_proxy 127.0.0.1:{$KOE_PORT} {
+		# ファイルの文字起こしの結果（NDJSON）を届いたところから返す
+		flush_interval -1
+	}
+}

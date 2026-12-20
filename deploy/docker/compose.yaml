@@ -1,0 +1,52 @@
+# koe を docker compose で動かす（Proxmox VE の LXC コンテナなど、マイクのないサーバ向け）。
+# 録音はクライアント側（koe-client・FusenRust・ブラウザ）で行い、音声を API で送る。
+#
+#   cp .env.example .env    # 必要なら値を変える
+#   docker compose up -d --build                    # koe だけ（http）
+#   docker compose --profile https up -d --build    # ブラウザのマイクを使うなら https の中継（Caddy）も
+#
+# 手順は docs/DEPLOY.md の「B. Proxmox VE の LXC（docker compose）」
+
+# プロジェクト名（ボリュームは koe_koe-data、koe_caddy-data になる）
+name: koe
+
+services:
+  koe:
+    build:
+      context: ../..
+      dockerfile: deploy/Containerfile
+    image: localhost/koe:latest
+    container_name: koe
+    restart: unless-stopped
+    # ホストのネットワークを使う（LXC の中で localhost から管理できるように。ポートの公開は不要）
+    network_mode: host
+    environment:
+      KOE_BIND: ${KOE_BIND:-0.0.0.0}
+      KOE_PORT: ${KOE_PORT:-18790}
+      TZ: ${TZ:-Asia/Tokyo}
+    volumes:
+      # 設定・モデル・トークン・ログ
+      - koe-data:/data
+    stop_grace_period: 20s
+
+  # ブラウザで LAN から開いてマイクを使うときだけ（ブラウザは https でないとマイクを許可しない）
+  caddy:
+    profiles: ["https"]
+    image: docker.io/library/caddy:2
+    container_name: koe-caddy
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      KOE_HOST: ${KOE_HOST:-}
+      KOE_HTTPS_PORT: ${KOE_HTTPS_PORT:-443}
+      KOE_PORT: ${KOE_PORT:-18790}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # LAN 用の認証局と証明書（root.crt をクライアントに入れる）
+      - caddy-data:/data
+    depends_on:
+      - koe
+
+volumes:
+  koe-data:
+  caddy-data:

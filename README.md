@@ -64,6 +64,13 @@ cargo build --release
 
 ビルドすると `target/release/koe`（Windows では `koe.exe`）ができます。
 
+## デプロイ（コンテナ）
+
+常駐させる方法は2つ用意しています。手順は **[docs/DEPLOY.md](docs/DEPLOY.md)** にあります。
+
+- **自分の PC で使う**（CachyOS）：podman ＋ systemd のユーザーサービス。この PC のマイク・再生中の音声を使う
+- **サーバに置いて API で使う**（Proxmox VE の LXC）：docker compose。マイクはクライアント側。ブラウザ用の https の中継（Caddy）も付けられる
+
 ## はじめかた
 
 1. 実行ファイルを好きなフォルダに置きます。設定やモデルは、このフォルダの中に作られます。Windows では書き込みできる場所に置いてください。
@@ -110,6 +117,7 @@ koe bench testdata/ --model kanaria-v1-q8 haas-ja-v1-int8    # 精度（CER）�
 koe install-service                          # systemd のユーザーユニットを作る（Linux）
 ```
 
+- `serve --bind <addr> --port <port>`（環境変数 `KOE_BIND` / `KOE_PORT`）で、config.toml の待ち受けを上書きできます（コンテナ向け）
 - 共通のオプション
   - `--home <dir>`：設定・モデル・データの置き場所を変えます（既定は実行ファイルのあるフォルダ）
   - `--log-level`：ログの詳細度

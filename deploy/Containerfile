@@ -1,0 +1,39 @@
+# koe のコンテナイメージ（podman / docker 共用）
+#   podman build -t localhost/koe:latest -f deploy/Containerfile .
+#   docker build -t koe:latest -f deploy/Containerfile .
+# ビルドの文脈はリポジトリの直下（.dockerignore で target/ などを除く）。
+
+# ---- ビルド ----
+FROM docker.io/library/rust:1-trixie AS build
+# cpal の pipewire 機能に libpipewire と clang（bindgen）、alsa が要る
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang libclang-dev pkg-config libpipewire-0.3-dev libasound2-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+# sherpa-onnx のビルド済みライブラリはビルド中に GitHub から取得する（target/ に置かれる）
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p koe-server \
+ && cp target/release/koe /usr/local/bin/koe
+
+# ---- 実行 ----
+FROM docker.io/library/debian:trixie-slim
+# libpipewire はサーバ側の録音（ホストの PipeWire につなぐ）に使う。マイクを使わない環境でも起動に必要。
+# pipewire-bin はクライアントの設定（/usr/share/pipewire/client.conf）のため（デーモンは動かさない）
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libstdc++6 libasound2t64 \
+      libpipewire-0.3-0t64 libpipewire-0.3-modules libspa-0.2-modules pipewire-bin tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --uid 10001 --create-home --shell /usr/sbin/nologin koe \
+ && mkdir -p /data /run/koe \
+ && chown koe:koe /data /run/koe
+COPY --from=build /usr/local/bin/koe /usr/local/bin/koe
+# 設定・モデル・データ・ログはすべて /data に置く（ボリュームにする）
+VOLUME /data
+# 時刻（ログ・履歴）は TZ で決まる。起動時に TZ を渡して変えられる
+ENV XDG_RUNTIME_DIR=/run/koe TZ=Asia/Tokyo
+USER koe
+EXPOSE 18790
+ENTRYPOINT ["/usr/local/bin/koe", "--home", "/data"]
+CMD ["serve"]

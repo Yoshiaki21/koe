@@ -1,0 +1,8 @@
+# コンテナのビルドに要らないもの（target/ は大きい。testdata の音声や実行時のファイルも入れない）
+target/
+.git/
+testdata/
+models/
+data/
+logs/
+config.toml

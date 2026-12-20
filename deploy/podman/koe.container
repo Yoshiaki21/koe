@@ -1,0 +1,35 @@
+# koe を podman（rootless）＋ systemd のユーザーサービスとして動かす（Quadlet）。
+# この PC のマイク・再生中の音声を使う構成：ホストのネットワークと PipeWire をそのまま使う。
+#
+# 置き場所：~/.config/containers/systemd/koe.container
+# 反映：systemctl --user daemon-reload && systemctl --user start koe
+# 手順は docs/DEPLOY.md の「A. CachyOS（podman＋systemd）」
+
+[Unit]
+Description=koe 日本語音声入力サーバ（podman）
+# サーバ側の録音で、ユーザーの PipeWire につなぐ
+Wants=pipewire.socket
+After=pipewire.socket network-online.target
+
+[Container]
+Image=localhost/koe:latest
+ContainerName=koe
+# ホストのネットワークを使う（localhost で開けば認証の省略とブラウザのマイクがそのまま使える）
+Network=host
+# コンテナ内のユーザーを自分の UID にそろえる（PipeWire のソケットと /data の所有者のため）
+UserNS=keep-id
+# 設定・モデル・データ・ログ（ホスト側のディレクトリは先に作っておく）
+Volume=%h/.local/share/koe:/data
+# ホストの PipeWire（マイク・再生中の音声）
+Volume=%t/pipewire-0:/run/koe/pipewire-0
+# 待ち受け。LAN からも使うなら 0.0.0.0 にして、WebUI で管理用パスワードを設定する
+Environment=KOE_BIND=127.0.0.1
+Environment=KOE_PORT=18790
+Environment=TZ=Asia/Tokyo
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

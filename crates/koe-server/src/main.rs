@@ -37,7 +37,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// サーバを起動する（既定）
-    Serve,
+    Serve {
+        /// 待ち受けるアドレス（config.toml の server.bind より優先。コンテナで使う）
+        #[arg(long, env = "KOE_BIND")]
+        bind: Option<String>,
+        /// 待ち受けるポート（config.toml の server.port より優先）
+        #[arg(long, env = "KOE_PORT")]
+        port: Option<u16>,
+    },
     /// 音声ファイル（wav、mp3、flac、ogg、m4a など）を認識して標準出力に出す。長いファイルは発話ごとに区切る
     Transcribe {
         file: PathBuf,
@@ -76,14 +83,18 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::resolve(cli.home.as_deref()).context("基準ディレクトリを決められません")?;
-    let command = cli.command.unwrap_or(Command::Serve);
-    if let Command::Serve = command {
-        return server::serve(home, &cli.log_level).await;
+    // デプロイ対応で変更：bind と port を引数・環境変数で上書きできるようにした（コンテナで config.toml を書き換えずに済むように）
+    let command = cli.command.unwrap_or_else(|| Command::Serve {
+        bind: std::env::var("KOE_BIND").ok().filter(|v| !v.is_empty()),
+        port: std::env::var("KOE_PORT").ok().and_then(|v| v.parse().ok()),
+    });
+    if let Command::Serve { bind, port } = command {
+        return server::serve(home, &cli.log_level, bind, port).await;
     }
     logging::init_stderr(&cli.log_level);
 
     match command {
-        Command::Serve => unreachable!(),
+        Command::Serve { .. } => unreachable!(),
         Command::Download { model_id } => {
             let preset = koe_core::models::find_preset(&home, &model_id)?;
             ensure_downloaded(&home, &preset, true).await

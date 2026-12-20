@@ -81,6 +81,7 @@
 | WebUI | `web/index.html`、`web/app.js`、`web/style.css`、`web/worklet.js`（マイク→16kHz s16le） |
 | bench 用音声 | `testdata/`（音声は git 管理外） |
 | 他のアプリ向けの API 仕様書（API を変えたら必ず直す） | `docs/API.md` |
+| デプロイ（コンテナイメージ、podman Quadlet、docker compose、Caddy） | `deploy/`、手順は `docs/DEPLOY.md` |
 | フェーズごとの報告 | `docs/progress/phase-N.md` |
 
 ### 4. 設計方針・規約
@@ -100,6 +101,8 @@
 - サーバ側の録音は WebSocket の接続と結びつける（接続が切れたら止める。クライアントが落ちてもマイクを開いたままにしないため）。ptt は `begin`〜`flush` の間だけ使う（音声が流れ続けるため）
 - koe-client は koe-core に依存しない（sherpa-onnx を FusenRust に持ち込まないため。デバイスは koe-audio で共用）
 - 開いたままの接続（SSE・WS・ファイルの文字起こし）は `Inner::shutdown` で閉じる。axum の graceful shutdown は接続が全部閉じるまで待つため（新しく常時接続を足すときは必ずこれを見る）。残っても5秒か2回目の Ctrl+C で終了
+- コンテナでは `KOE_BIND` / `KOE_PORT` で待ち受けを上書きする（config.toml は書き換えない）。ホストのネットワーク（host）で動かす（localhost の認証省略と、LXC の中から管理するため）
+- サーバ側の録音をコンテナでするには、ホストの `pipewire-0` ソケットを `/run/koe/` に渡し、`UserNS=keep-id` で UID をそろえる。イメージには `pipewire-bin`（client.conf のため）が要る
 - cpal のストリームは専用スレッドで持つ（OS によってはスレッドをまたげないため）
 
 ### 5. よく使うコマンド

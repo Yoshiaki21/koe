@@ -63,14 +63,51 @@ pub fn router(st: AppState) -> Router {
         .with_state(st)
 }
 
-pub async fn serve(home: Home, log_level: &str) -> anyhow::Result<()> {
+/// 終了の合図：Ctrl+C（SIGINT）か SIGTERM（systemd・podman・docker の停止）
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// `bind` / `port` は config.toml より優先する（引数か環境変数 KOE_BIND / KOE_PORT）。config.toml には書き戻さない
+pub async fn serve(
+    home: Home,
+    log_level: &str,
+    bind: Option<String>,
+    port: Option<u16>,
+) -> anyhow::Result<()> {
     let ring = LogRing::new();
     let _guard = crate::logging::init_server(log_level, &home.logs_dir(), &ring)
         .context("ログを初期化できません")?;
     let cfg = koe_core::config::load_or_create(&home.config_file())?;
-    let addr: SocketAddr = format!("{}:{}", cfg.server.bind, cfg.server.port)
+    let bind = bind.unwrap_or_else(|| cfg.server.bind.clone());
+    let port = port.unwrap_or(cfg.server.port);
+    // IPv6 のアドレスは [] で囲む
+    let host = if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]")
+    } else {
+        bind
+    };
+    let addr: SocketAddr = format!("{host}:{port}")
         .parse()
-        .context("server.bind / server.port が正しくありません")?;
+        .context("server.bind / server.port（または KOE_BIND / KOE_PORT）が正しくありません")?;
     let st = Inner::new(home, cfg, ring)?;
 
     files::clean_tmp(&st);
@@ -94,7 +131,8 @@ pub async fn serve(home: Home, log_level: &str) -> anyhow::Result<()> {
         router(st).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        // デプロイ対応で変更：SIGTERM（コンテナや systemd の停止）でも終了する
+        shutdown_signal().await;
         tracing::info!("終了します");
         // WebUI の SSE などの開いたままの接続を閉じる（これがないと Ctrl+C で終わらなかった）
         shutdown.cancel();

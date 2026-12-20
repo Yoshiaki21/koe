@@ -316,7 +316,7 @@ encoder = "onnx/v1_0/encoder.onnx"
 
 ## 15. CLI
 ```
-koe [serve]                       サーバを起動する（既定）
+koe [serve] [--bind A] [--port P] サーバを起動する（既定）。bind/port は環境変数 KOE_BIND/KOE_PORT でも指定でき、config.toml より優先（書き戻さない）。SIGINT と SIGTERM で終了
 koe transcribe <file> [--model ID] [--format text|srt|tsv] [--postprocess]
                                   音声ファイルを認識して標準出力に出す（55秒を超えるものは VAD で区切る）
 koe bench <dir> [--model ID ...]  CER と RTF を測定して表で出す
