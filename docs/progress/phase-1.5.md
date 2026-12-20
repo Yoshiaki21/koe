@@ -54,6 +54,11 @@ Detailed spec: "Phase 1.5" in section 16 of `docs/SPEC.md` (written at the start
   Adding 300ms of silence at both ends made it correct, so the preset option `pad_ms` was added (Haas presets use 300, Kanaria uses 0 / unchanged).
   v1.5 did not show this, but it was set to 300 to match.
 
+- **Model downloads failed with "通信エラー: error decoding response body"** (found in the user's testing; Haas v1.0 FP32 failed every time).
+  Cause: all GET requests were sent up front to learn the sizes, then the bodies were read one by one. While the large encoder was downloading, the CDN closed the other idle connections (not a rate limit).
+  Fix: sizes come from HEAD; each GET is sent right before its body is read; a dropped transfer resumes with Range (up to 3 retries); a stall of 60 s is an error.
+  Checked: Haas v1.0 FP32 (2.5 GB) into an empty home → success, sha256 matches. Added a test with a local server that drops the connection mid-body.
+
 ## Known limitations and open issues
 - `haas-ja-v1.5-int8` is a **third-party unofficial conversion** (sakurasui, Apache-2.0; NOTICE describes the changes). Only the "verbatim" mode is included.
 - The 2026-12-14 official `third-intelligence/Haas-ja-v1.5-ONNX` is a different layout from sherpa-onnx (split encoder weights, a separate decoder_step, etc.) and cannot be read by the current engine, so it is not used.
