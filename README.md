@@ -66,10 +66,70 @@ cargo build --release
 
 ## デプロイ（コンテナ）
 
-常駐させる方法は2つ用意しています。手順は **[docs/DEPLOY.md](docs/DEPLOY.md)** にあります。
+常駐させる方法を2つ用意しています。詳しい手順と、うまくいかないときの対処は **[docs/DEPLOY.md](docs/DEPLOY.md)** にあります。
 
-- **自分の PC で使う**（CachyOS）：podman ＋ systemd のユーザーサービス。この PC のマイク・再生中の音声を使う
-- **サーバに置いて API で使う**（Proxmox VE の LXC）：docker compose。ドメイン＋ Let's Encrypt の https（Caddy）。マイクはクライアント側。管理画面は `https://<ドメイン>/admin/`（`.env` に管理用パスワードを書いたときだけ）
+| | A. 自分の PC で使う | B. サーバに置いて API で使う |
+|---|---|---|
+| 動かす場所 | CachyOS（デスクトップ） | Proxmox VE の LXC コンテナ |
+| 仕組み | podman（rootless）＋ systemd のユーザーサービス（Quadlet） | docker compose ＋ Caddy（Let's Encrypt） |
+| マイク | この PC のマイク・再生中の音声、ブラウザのマイク | クライアント側（FusenRust・koe-client・ブラウザ） |
+| 接続 | `http://127.0.0.1:18790/` | `https://<ドメイン>/api/v1`（インターネットに公開） |
+| WebUI | `http://127.0.0.1:18790/`（ログイン不要） | `https://<ドメイン>/admin/`（`.env` に管理用パスワードを書いたときだけ） |
+
+使うファイルは `deploy/` にあります（`Containerfile`、`podman/koe.container`、`docker/compose.yaml`・`.env.example`・`Caddyfile`）。
+
+### A. CachyOS（podman ＋ systemd）
+
+```bash
+sudo pacman -S --needed podman git
+cd ~/GitHub/koe
+podman build -t localhost/koe:latest -f deploy/Containerfile .   # イメージを作る（数分）
+mkdir -p ~/.local/share/koe ~/.config/containers/systemd          # データの置き場所（/data になる）
+cp deploy/podman/koe.container ~/.config/containers/systemd/
+systemctl --user daemon-reload
+systemctl --user start koe                                        # 以後はログインすると自動で起動
+```
+
+- ブラウザで http://127.0.0.1:18790/ を開き、モデルをロードして使います。
+- ホストのネットワークと PipeWire をそのまま使うので、「サーバのマイク」「サーバの再生中の音声」も使えます。
+- ログインしていなくても起動させるなら `loginctl enable-linger $USER`。
+- ログは `journalctl --user -u koe -f`。
+- 更新は `git pull` → `podman build …` → `systemctl --user restart koe`。
+
+### B. Proxmox VE の LXC（docker compose ＋ Let's Encrypt）
+
+事前に次の3つを用意します。
+
+- ドメインの DNS（A レコード）を自宅の公開 IP に向ける
+- ルーターで **80・443 番**を LXC に転送する
+- LXC（Debian 13、非特権）の機能「nesting」「keyctl」を有効にして、Docker を入れる
+
+```bash
+git clone https://github.com/Yoshiaki21/koe.git /opt/koe
+cd /opt/koe/deploy/docker
+cp .env.example .env && chmod 600 .env
+nano .env                       # KOE_DOMAIN、ACME_EMAIL、KOE_ADMIN_PASSWORD（12文字以上）を書く
+docker compose up -d --build    # 初回はビルドに 10〜20 分。証明書は Caddy が自動で取得・更新
+```
+
+1. `https://<ドメイン>/admin/` にログインし、モデルの取得・ロードとトークンの発行をします。
+2. 終わったら `.env` の `KOE_ADMIN_PASSWORD` を空に戻し、`docker compose up -d` を実行します。`/admin` と管理 API は 404 になります。発行済みのトークンとロードしたモデルは、そのまま使えます。
+3. クライアント（FusenRust など）には URL `https://<ドメイン>` とトークンを設定します。
+
+- トップ（`/`）など、API と `/admin` 以外のパスは 404 です。
+- koe 本体は `127.0.0.1` で待ち受け、外からは Caddy（https）経由でしか届きません。
+- 管理用パスワードは `.env` の値だけを使い、WebUI からは変えられません。この構成では、localhost でも認証を省略しません。
+- 更新は `git pull && docker compose up -d --build`。
+
+### コンテナ向けの環境変数
+
+| 変数 | 内容 |
+|---|---|
+| `KOE_BIND` / `KOE_PORT` | 待ち受けるアドレスとポート（config.toml より優先） |
+| `KOE_WEBUI_PATH` | WebUI を置くパス（例 `/admin`）。`/` 以外にすると、他のパスは API を除いて 404 |
+| `KOE_ADMIN_REQUIRE_PASSWORD` | `true` なら管理用パスワードが必須。なければ WebUI と管理 API は 404 |
+| `KOE_ADMIN_PASSWORD` | 管理用パスワード（12 文字以上） |
+| `TZ` | ログや履歴の時刻（既定 `Asia/Tokyo`） |
 
 ## はじめかた
 
