@@ -13,6 +13,11 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
+/// ログの絞り込み。symphonia の細かい警告（ファイル先頭の余分なバイトなど）は出さない
+fn filter(level: &str) -> EnvFilter {
+    EnvFilter::new(format!("{level},symphonia_core=error,symphonia=error"))
+}
+
 const RING_CAPACITY: usize = 300;
 
 /// 直近のログ（WebUI の状態タブ用）
@@ -96,7 +101,7 @@ fn local_time() -> ChronoLocal {
 pub fn init_stderr(level: &str) {
     tracing_subscriber::fmt()
         .with_timer(local_time())
-        .with_env_filter(EnvFilter::new(level))
+        .with_env_filter(filter(level))
         .with_writer(std::io::stderr)
         .init();
 }
@@ -111,14 +116,14 @@ pub fn init_server(level: &str, logs_dir: &Path, ring: &LogRing) -> std::io::Res
             tracing_subscriber::fmt::layer()
                 .with_timer(local_time())
                 .with_writer(std::io::stderr)
-                .with_filter(EnvFilter::new(level)),
+                .with_filter(filter(level)),
         )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_timer(local_time())
                 .with_writer(file_writer)
-                .with_filter(EnvFilter::new(level)),
+                .with_filter(filter(level)),
         )
         .with(
             tracing_subscriber::fmt::layer()
@@ -126,7 +131,7 @@ pub fn init_server(level: &str, logs_dir: &Path, ring: &LogRing) -> std::io::Res
                 .with_target(false)
                 .with_timer(ChronoLocal::new("%m-%d %H:%M:%S".into()))
                 .with_writer(ring.clone())
-                .with_filter(EnvFilter::new(level)),
+                .with_filter(filter(level)),
         )
         .init();
     Ok(guard)

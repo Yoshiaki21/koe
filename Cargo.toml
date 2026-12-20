@@ -30,6 +30,8 @@ reqwest = { version = "0.13.5", features = ["stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sherpa-onnx = "2.0.4"
+# 音声ファイルの読み込み（純 Rust。Opus は非対応）
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "flac", "ogg", "vorbis", "isomp4", "aac", "alac", "aiff", "mkv"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-util = "0.7.20"

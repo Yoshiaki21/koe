@@ -5,6 +5,7 @@ pub mod cer;
 pub mod config;
 pub mod download;
 pub mod engine;
+pub mod longform;
 pub mod models;
 pub mod paths;
 pub mod postprocess;

@@ -147,6 +147,78 @@ pub struct Transcript {
     pub decode_ms: u64,
 }
 
+/// ファイルの文字起こしで届くイベント
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileEvent {
+    Start {
+        model: String,
+        name: String,
+        /// 音声の長さ（分からなければ None）
+        duration_ms: Option<u64>,
+    },
+    /// どこまで読んだか（約10秒ごと）
+    Progress {
+        position_ms: u64,
+    },
+    /// 1発話分の結果（空の結果は送られない）
+    Segment {
+        index: usize,
+        start_ms: u64,
+        end_ms: u64,
+        text: String,
+        raw_text: String,
+        decode_ms: u64,
+    },
+    Done {
+        duration_ms: u64,
+        segments: usize,
+        /// 認識できずに飛ばした発話の数
+        #[serde(default)]
+        skipped: usize,
+        decode_ms: u64,
+        elapsed_ms: u64,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+type ByteStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
+
+/// ファイルの文字起こしの結果を受け取る。drop すると接続を切り、サーバも処理をやめる
+pub struct FileJob {
+    stream: ByteStream,
+    buf: Vec<u8>,
+}
+
+impl FileJob {
+    /// 次のイベント。終わったら None
+    pub async fn next_event(&mut self) -> Option<Result<FileEvent>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                return Some(serde_json::from_slice(&line).map_err(|e| ClientError::Api {
+                    code: "bad_response".into(),
+                    message: e.to_string(),
+                }));
+            }
+            match self.stream.next().await {
+                Some(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
+                Some(Err(e)) => return Some(Err(e.into())),
+                None => return None,
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ApiErrorBody {
     error: ApiErrorInner,
@@ -239,6 +311,32 @@ impl Client {
             .body(wav);
         let resp = self.auth(req).send().await?;
         Ok(Self::check(resp).await?.json().await?)
+    }
+
+    /// 音声ファイル（wav、mp3、flac、ogg、m4a など。2GB まで）を文字起こしする。長いファイルは発話ごとに区切って、
+    /// 認識できたところから [`FileJob::next_event`] で返す。`name` は元のファイル名（形式の手がかり）、
+    /// `model` はロード済みのモデルの id（None でメインモデル）。同時に1つまで（処理中なら `file_busy`）
+    pub async fn transcribe_file(
+        &self,
+        data: Vec<u8>,
+        name: &str,
+        model: Option<&str>,
+    ) -> Result<FileJob> {
+        let mut query = vec![("name", name)];
+        if let Some(m) = model {
+            query.push(("model", m));
+        }
+        let req = self
+            .http
+            .post(self.url("/transcribe/file"))
+            .query(&query)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(data);
+        let resp = Self::check(self.auth(req).send().await?).await?;
+        Ok(FileJob {
+            stream: Box::pin(resp.bytes_stream()),
+            buf: Vec::new(),
+        })
     }
 
     /// サーバの PC で録音する。別のセッションが録音中なら `capture_busy` のエラーになる。

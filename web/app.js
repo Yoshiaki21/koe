@@ -119,6 +119,7 @@ function selectTab(name) {
   if (name === "settings") loadConfig();
   if (name === "status") loadStatus();
   if (name === "compare") loadModels();
+  if (name === "file") loadModels();
 }
 for (const b of $$("#tabs button")) b.addEventListener("click", () => selectTab(b.dataset.tab));
 
@@ -442,6 +443,150 @@ function renderCompareModels() {
 }
 
 // ------------------------------------------------------------------
+// ファイルの文字起こし
+// ------------------------------------------------------------------
+
+const fileJob = { file: null, xhr: null, segments: [], running: false };
+
+function fmtClock(ms, sep = ".") {
+  const t = Math.floor(ms / 1000);
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${h ? h + ":" : ""}${pad(m)}:${pad(s)}${sep === "," ? "," + pad(ms % 1000, 3) : ""}`;
+}
+const srtTime = (ms) => {
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)},${pad(ms % 1000, 3)}`;
+};
+
+function renderFileModels() {
+  const sel = $("#file-model");
+  const prev = sel.value;
+  const loaded = modelsCache.filter((m) => m.state === "loaded").sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
+  sel.replaceChildren(...loaded.map((m) => el("option", { value: m.id }, m.name + (m.primary ? "（メイン）" : ""))));
+  if (loaded.some((m) => m.id === prev)) sel.value = prev;
+  updateFileButtons();
+}
+
+function updateFileButtons() {
+  $("#file-start").disabled = !fileJob.file || fileJob.running || !$("#file-model").value;
+  $("#file-cancel").classList.toggle("hidden", !fileJob.running);
+  const has = fileJob.segments.length > 0;
+  for (const id of ["#file-copy", "#file-save-txt", "#file-save-srt"]) $(id).disabled = !has;
+}
+
+function setFile(f) {
+  if (!f || fileJob.running) return;
+  fileJob.file = f;
+  $("#file-name").textContent = `${f.name}（${fmtBytes(f.size)}）`;
+  updateFileButtons();
+}
+$("#file-input").addEventListener("change", (e) => setFile(e.target.files[0]));
+const drop = $("#file-drop");
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); setFile(e.dataTransfer.files[0]); });
+$("#file-show-time").addEventListener("change", (e) => $("#file-rows").classList.toggle("no-time", !e.target.checked));
+
+function fileProgress(text, ratio) {
+  $("#file-progress-box").classList.remove("hidden");
+  $("#file-progress").textContent = text;
+  $("#file-progress-bar").style.width = ratio == null ? "0" : Math.min(100, ratio * 100).toFixed(1) + "%";
+}
+
+function addSegment(ev) {
+  fileJob.segments.push(ev);
+  const li = el("li", {},
+    el("span", { class: "ts" }, `${fmtClock(ev.start_ms)} – ${fmtClock(ev.end_ms)}`),
+    el("span", {}, ev.text));
+  if (ev.raw_text !== ev.text) li.title = "置換前：" + ev.raw_text;
+  $("#file-rows").append(li);
+}
+
+function startFileJob() {
+  const f = fileJob.file;
+  const model = $("#file-model").value;
+  if (!f || !model) return;
+  fileJob.segments = [];
+  $("#file-rows").replaceChildren();
+  $("#file-msg").textContent = "";
+  fileJob.running = true;
+  updateFileButtons();
+  let duration = null, seen = 0, lastPos = 0;
+  const xhr = new XMLHttpRequest();
+  fileJob.xhr = xhr;
+  xhr.open("POST", `${API}/transcribe/file?name=${encodeURIComponent(f.name)}&model=${encodeURIComponent(model)}`);
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) fileProgress(`送信中 ${fmtBytes(e.loaded)} / ${fmtBytes(e.total)}`, e.loaded / e.total);
+  };
+  xhr.upload.onload = () => fileProgress("読み込んでいます…", 0);
+  // 結果は1行に1つの JSON で、届いたところから表示する
+  const consume = () => {
+    if (xhr.status !== 200) return;
+    const text = xhr.responseText;
+    let nl;
+    while ((nl = text.indexOf("\n", seen)) >= 0) {
+      const lineText = text.slice(seen, nl);
+      seen = nl + 1;
+      if (!lineText.trim()) continue;
+      let ev;
+      try { ev = JSON.parse(lineText); } catch (_) { continue; }
+      if (ev.type === "start") duration = ev.duration_ms;
+      else if (ev.type === "progress") lastPos = ev.position_ms;
+      else if (ev.type === "segment") { lastPos = Math.max(lastPos, ev.end_ms); addSegment(ev); }
+      else if (ev.type === "done") {
+        const skipped = ev.skipped ? `、認識できなかった発話 ${ev.skipped}` : "";
+        fileProgress(`完了：${fmtClock(ev.duration_ms)} の音声を ${(ev.elapsed_ms / 1000).toFixed(1)} 秒で処理（${ev.segments} 発話${skipped}）`, 1);
+        continue;
+      } else if (ev.type === "error") { fileProgress(`エラー：${ev.message}`, null); continue; }
+      if (ev.type !== "start") {
+        fileProgress(`認識中 ${fmtClock(lastPos)}${duration ? " / " + fmtClock(duration) : ""}`, duration ? lastPos / duration : null);
+      }
+      updateFileButtons();
+    }
+  };
+  xhr.onprogress = consume;
+  xhr.onload = () => {
+    if (xhr.status !== 200) {
+      let msg = xhr.statusText;
+      try { msg = JSON.parse(xhr.responseText).error.message; } catch (_) { /* そのまま */ }
+      fileProgress(`エラー：${msg}`, null);
+    } else consume();
+    finishFileJob();
+  };
+  xhr.onerror = () => { fileProgress("サーバとの接続が切れました", null); finishFileJob(); };
+  xhr.onabort = () => { fileProgress(`中止しました（${fileJob.segments.length} 発話まで）`, null); finishFileJob(); };
+  fileProgress("送信中…", 0);
+  xhr.send(f);
+}
+
+function finishFileJob() {
+  fileJob.running = false;
+  fileJob.xhr = null;
+  updateFileButtons();
+}
+
+$("#file-start").addEventListener("click", startFileJob);
+$("#file-cancel").addEventListener("click", () => fileJob.xhr && fileJob.xhr.abort());
+
+const fileText = () => fileJob.segments.map((s) => s.text).join("\n");
+function downloadText(name, text) {
+  const a = el("a", { href: URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" })), download: name });
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+const baseName = () => (fileJob.file ? fileJob.file.name.replace(/\.[^.]+$/, "") : "koe");
+$("#file-copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(fileText()); $("#file-msg").textContent = "コピーしました"; }
+  catch (_) { $("#file-msg").textContent = "コピーできませんでした（http の LAN アクセスではブラウザがクリップボードを許可しません）"; }
+  setTimeout(() => ($("#file-msg").textContent = ""), 2500);
+});
+$("#file-save-txt").addEventListener("click", () => downloadText(baseName() + ".txt", fileText() + "\n"));
+$("#file-save-srt").addEventListener("click", () => downloadText(baseName() + ".srt",
+  fileJob.segments.map((s, i) => `${i + 1}\n${srtTime(s.start_ms)} --> ${srtTime(s.end_ms)}\n${s.text}\n`).join("\n")));
+
+// ------------------------------------------------------------------
 // モデル
 // ------------------------------------------------------------------
 
@@ -498,6 +643,7 @@ function renderModels() {
         el("dt", {}, "サイズ"), el("dd", {}, fmtBytes(lm.size_bytes))))
     : ["なし"]));
   renderCompareModels();
+  renderFileModels();
 }
 
 async function act(method, path, body) {

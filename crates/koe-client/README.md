@@ -41,6 +41,26 @@ while let Some(ev) = s.next_event().await {
 // 止める：残りの結果が届いてから next_event が None を返す。Session を drop すると即座に切断（録音も止まる）
 s.stop()?;
 ```
-- 他に `health()`、`status()`（メインモデル、サーバ側の録音の状態など）、`transcribe_wav(bytes)`。
+- 他に `health()`、`status()`（メインモデル、サーバ側の録音の状態など）、`transcribe_wav(bytes)`（短い音声。wav 以外も可）。
+
+### ファイルの文字起こし
+
+```rust
+let data = std::fs::read("会議.mp3")?;
+// モデルはロード済みのものから選ぶ（None でメインモデル）。同時に1つまで
+let mut job = client.transcribe_file(data, "会議.mp3", None).await?;
+while let Some(ev) = job.next_event().await {
+    match ev? {
+        FileEvent::Segment { start_ms, end_ms, text, .. } => { /* 発話ごとの結果 */ }
+        FileEvent::Progress { position_ms } => { /* どこまで読んだか */ }
+        FileEvent::Done { segments, .. } => {}
+        FileEvent::Error { message, .. } => {}
+        _ => {}
+    }
+}
+// 途中でやめるときは job を drop する（サーバも処理をやめる）
+```
+- 読める形式：wav、mp3、flac、ogg（Vorbis）、m4a（AAC・ALAC）、aiff、mkv。Opus は読めない。
+- 例：`cargo run -p koe-client --example transcribe_file -- 音声.mp3 [--model …] [--token …]`
 - 動く例：`cargo run -p koe-client --example listen -- --source server-mic|server-loopback|local-mic [--mode ptt] [--token …]`
 - API の詳細は koe の `docs/SPEC.md`（11章と16章 フェーズ2）。

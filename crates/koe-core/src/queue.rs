@@ -130,6 +130,16 @@ impl RecognitionQueue {
         self.submit(samples.into(), Target::Primary).await
     }
 
+    /// 指定したモデルで認識する（ファイルの文字起こしでモデルを選ぶため）
+    pub async fn recognize_with(
+        &self,
+        model: &str,
+        samples: Vec<f32>,
+    ) -> Result<Recognized, QueueError> {
+        self.submit(samples.into(), Target::Model(model.to_string()))
+            .await
+    }
+
     /// ロード済みの全モデルで認識する（メインモデルが先頭）。モデルごとの結果を返す
     pub async fn recognize_all(
         &self,

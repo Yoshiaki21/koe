@@ -27,8 +27,8 @@ pub enum Mode {
 pub enum SegEvent {
     /// 発話が始まった
     SpeechStart,
-    /// 1発話分の音声（16kHz モノラル f32）
-    Utterance(Vec<f32>),
+    /// 1発話分の音声（16kHz モノラル f32）。`start` は先頭のサンプルの位置（作成か flush してから数えたサンプル数）
+    Utterance { samples: Vec<f32>, start: u64 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +54,8 @@ pub struct Segmenter {
     in_speech: bool,
     /// ptt モードで溜めている音声
     ptt_buf: Vec<f32>,
+    /// ptt モードで受け取ったサンプル数（ptt_buf の位置を求めるため）
+    ptt_fed: u64,
 }
 
 impl Segmenter {
@@ -72,6 +74,7 @@ impl Segmenter {
             history_start: 0,
             in_speech: false,
             ptt_buf: Vec::new(),
+            ptt_fed: 0,
         };
         if mode == Mode::Vad {
             s.vad = Some(s.create_vad()?);
@@ -154,20 +157,23 @@ impl Segmenter {
             let end = start + seg.n().max(0) as u64;
             let from = start.saturating_sub(pre).max(self.history_start);
             let hist_end = self.history_start + self.history.len() as u64;
-            let audio = if end <= hist_end && from < end {
+            let (audio, at) = if end <= hist_end && from < end {
                 let a = (from - self.history_start) as usize;
                 let b = (end - self.history_start) as usize;
-                self.history.range(a..b).copied().collect()
+                (self.history.range(a..b).copied().collect(), from)
             } else {
                 // 自前のバッファから外れた場合は、VAD の切り出しをそのまま使う
-                seg.samples().to_vec()
+                (seg.samples().to_vec(), start)
             };
             vad.pop();
             if !self.in_speech {
                 events.push(SegEvent::SpeechStart);
             }
             self.in_speech = false;
-            events.push(SegEvent::Utterance(audio));
+            events.push(SegEvent::Utterance {
+                samples: audio,
+                start: at,
+            });
         }
     }
 
@@ -181,13 +187,18 @@ impl Segmenter {
             events.push(SegEvent::SpeechStart);
         }
         self.ptt_buf.extend_from_slice(samples);
+        self.ptt_fed += samples.len() as u64;
         // 最長を超えたら、その時点で区切る。続きは次の発話として扱う
         let max = self.max_samples();
         while self.ptt_buf.len() >= max {
+            let buf_start = self.ptt_fed - self.ptt_buf.len() as u64;
             let rest = self.ptt_buf.split_off(max);
             let chunk = std::mem::replace(&mut self.ptt_buf, rest);
-            if let Some(trimmed) = self.trim_silence(&chunk) {
-                events.push(SegEvent::Utterance(trimmed));
+            if let Some((offset, trimmed)) = self.trim_silence(&chunk) {
+                events.push(SegEvent::Utterance {
+                    samples: trimmed,
+                    start: buf_start + offset as u64,
+                });
                 if !self.ptt_buf.is_empty() {
                     events.push(SegEvent::SpeechStart);
                 }
@@ -213,17 +224,21 @@ impl Segmenter {
             }
             Mode::Ptt => {
                 let buf = std::mem::take(&mut self.ptt_buf);
+                let buf_start = self.ptt_fed - buf.len() as u64;
                 self.in_speech = false;
-                if let Some(trimmed) = self.trim_silence(&buf) {
-                    events.push(SegEvent::Utterance(trimmed));
+                if let Some((offset, trimmed)) = self.trim_silence(&buf) {
+                    events.push(SegEvent::Utterance {
+                        samples: trimmed,
+                        start: buf_start + offset as u64,
+                    });
                 }
             }
         }
         Ok(events)
     }
 
-    /// 前後の無音を削る。音声が見つからなければ None
-    fn trim_silence(&self, buf: &[f32]) -> Option<Vec<f32>> {
+    /// 前後の無音を削る。(削った後の先頭の位置, 音声) を返す。音声が見つからなければ None
+    fn trim_silence(&self, buf: &[f32]) -> Option<(usize, Vec<f32>)> {
         if buf.is_empty() {
             return None;
         }
@@ -231,7 +246,7 @@ impl Segmenter {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("無音の削除に失敗しました（そのまま認識します）: {e}");
-                return Some(buf.to_vec());
+                return Some((0, buf.to_vec()));
             }
         };
         let (mut first, mut last) = (usize::MAX, 0usize);
@@ -256,6 +271,6 @@ impl Segmenter {
         let pad = self.pre_roll();
         let a = first.saturating_sub(pad);
         let b = (last + pad).min(buf.len());
-        (a < b).then(|| buf[a..b].to_vec())
+        (a < b).then(|| (a, buf[a..b].to_vec()))
     }
 }

@@ -11,6 +11,7 @@
   <h1>koe</h1>
   <nav id="tabs">
     <button data-tab="input" class="active">音声入力</button>
+    <button data-tab="file">ファイル</button>
     <button data-tab="compare">比較</button>
     <button data-tab="models">モデル</button>
     <button data-tab="tokens">トークン</button>
@@ -68,6 +69,36 @@
     <div class="card">
       <h3>発話ごとの履歴</h3>
       <ul id="utt-list" class="utt-list"></ul>
+    </div>
+  </section>
+
+  <!-- ファイルの文字起こし -->
+  <section data-panel="file" class="panel hidden">
+    <div class="card">
+      <div id="file-drop" class="drop">
+        <p>音声ファイルをここにドロップ、または <label class="link">選ぶ<input type="file" id="file-input" accept="audio/*,video/mp4,video/x-matroska,video/webm,.wav,.mp3,.flac,.ogg,.oga,.m4a,.mp4,.aac,.aif,.aiff,.mkv" hidden></label></p>
+        <p class="muted">wav、mp3、flac、ogg（Vorbis）、m4a（AAC・ALAC）、aiff、mkv。Opus（.opus、ブラウザの録音の webm など）は読めません。2GB まで。長いファイルは発話ごとに区切って認識します。</p>
+        <p id="file-name" class="file-name"></p>
+      </div>
+      <div class="controls" style="margin-top:0.8rem">
+        <label>モデル <select id="file-model"></select></label>
+        <button id="file-start" class="primary" disabled>文字起こし</button>
+        <button id="file-cancel" class="danger hidden">中止</button>
+      </div>
+      <div id="file-progress-box" class="hidden" style="margin-top:0.8rem">
+        <span class="progress wide"><div id="file-progress-bar"></div></span>
+        <span id="file-progress" class="muted"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row">
+        <button id="file-copy" disabled>全文コピー</button>
+        <button id="file-save-txt" disabled>テキストで保存</button>
+        <button id="file-save-srt" disabled>字幕（.srt）で保存</button>
+        <label class="inline"><input type="checkbox" id="file-show-time" checked> 時刻を表示</label>
+        <span id="file-msg" class="muted"></span>
+      </div>
+      <ol id="file-rows" class="segments"></ol>
     </div>
   </section>
 

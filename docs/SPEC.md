@@ -184,7 +184,7 @@ encoder = "onnx/v1_0/encoder.onnx"
   - 進捗（受信バイト数／全体のバイト数）を WebUI に送る（SSE）。
   - ダウンロードを中断できるようにする。
 - VAD のモデル（silero_vad.onnx）も、同じ仕組みで初回に取得する（取得元は sherpa-onnx 公式の配布先。URL は実装時に確認）。
-- ロード、アンロード、切り替えは WebUI（管理者）からだけ行う。**外部クライアントからモデルは指定できない。**
+- ロード、アンロード、切り替えは WebUI（管理者）からだけ行う。**外部クライアントからモデルは指定できない**（例外：ファイルの文字起こしでは、ロード済みのモデルから選べる。ロードはしない）。
 - 切り替えたときは、処理中の発話を終えてから差し替え、接続中のクライアントに `model_changed` を通知する。
 - 起動したときは `state.json` にある最後のモデルを自動でロードする（`autoload = true` の場合）。
 - モデルがロードされていない間、API は 503 を返し、WebSocket には `model_not_loaded` を送る。
@@ -230,7 +230,8 @@ encoder = "onnx/v1_0/encoder.onnx"
 |---|---|---|---|
 | GET | `/health` | 不要 | `{"status":"ok"}` |
 | GET | `/status` | トークン | バージョン、ロード中のモデル、キューの長さ |
-| POST | `/transcribe` | トークン | wav ファイル（`audio/wav`）を送ると、1発話として認識して `final` と同じ形の JSON を返す |
+| POST | `/transcribe?name=` | トークン | 音声ファイル（wav・mp3 など。`name` は元のファイル名で、形式の手がかり）を送ると、1発話として認識して `final` と同じ形の JSON を返す。32MB まで |
+| POST | `/transcribe/file?name=&model=` | トークン | 長い音声ファイルを発話ごとに区切って認識し、結果を NDJSON で順に返す（16章「ファイルの文字起こし」） |
 | WS | `/stream` | トークン | 音声を送ると、認識イベントが返る（11.3） |
 
 ### 11.3 WebSocket `/api/v1/stream`
@@ -299,6 +300,7 @@ encoder = "onnx/v1_0/encoder.onnx"
 
 | タブ | 内容 |
 |---|---|
+| ファイル | 音声ファイルの選択（ドロップ）、モデルの選択（ロード済みのもの）、進捗、発話ごとの結果（時刻付き）、全文コピー、.txt・.srt で保存、中止 |
 | 音声入力 | 開始・停止ボタン、Push-to-talk ボタン（押している間だけ録音。スペースキーでも操作可）、モード切り替え（vad/ptt）、音量メーター、状態表示（待機、発話中、認識中）、**テキストエリア（結果をカーソル位置に挿入）**、全文コピーボタン、発話ごとの履歴（処理時間付き）、自動コピーのオン・オフ |
 | モデル | プリセットの一覧、状態、ダウンロードの進捗、ロード・アンロード・中断、ロード中のモデルの詳細 |
 | トークン | 発行（名前を入力）、一覧、無効化、発行直後の1回だけの表示とコピー |
@@ -313,7 +315,8 @@ encoder = "onnx/v1_0/encoder.onnx"
 ## 15. CLI
 ```
 koe [serve]                       サーバを起動する（既定）
-koe transcribe <wav> [--model ID] 1ファイルを認識して標準出力に出す
+koe transcribe <file> [--model ID] [--format text|srt|tsv] [--postprocess]
+                                  音声ファイルを認識して標準出力に出す（55秒を超えるものは VAD で区切る）
 koe bench <dir> [--model ID ...]  CER と RTF を測定して表で出す
 koe download <model-id>           モデルを取得するだけ
 koe install-service               systemd のユーザーユニットを作る（Linux のみ。唯一の例外的な書き込み先）
@@ -459,6 +462,24 @@ loopback_device = ""     # 空なら既定の出力（再生中の音声）
 - 2つ目の録音の要求は `capture_busy` で断られ、接続を切ると録音が止まる。
 - koe-client の例で、サーバ側の録音・クライアント側の録音の両方で結果を受け取れる（トークンあり・なし）。
 - Windows 向けにビルドが通る（実機での動作確認はユーザーが行う）。
+
+### ファイルの文字起こし（フェーズ2の後に追加）
+- 読める形式：wav（hound）と、symphonia（純 Rust）で mp3、flac、ogg（Vorbis）、m4a/mp4（AAC・ALAC）、aiff、mkv/webm（Vorbis など）。**Opus は読めない**（symphonia が対応していない。変換を案内するエラーを返す）。
+- どれも 16kHz モノラルに変換してから認識する（チャンネルは平均、リサンプリングは sherpa-onnx の LinearResampler）。
+- 長いファイルは少しずつ読み、silero VAD（config の `[vad]` と同じ設定）で発話ごとに区切って、区切れたところから認識する（メモリに全部を持たない）。
+- `POST /api/v1/transcribe/file?name=<元のファイル名>&model=<ロード済みのモデル>`（本文は音声ファイル。2GB まで）
+  - モデルを省略するとメインモデル。ロードされていないモデルは 409 `model_not_loaded`。
+  - 同時に1つまで（処理中なら 409 `file_busy`）。音声入力と同じ認識キューに並ぶ（発話ごとなので、音声入力が長く待たされない）。
+  - 受け取ったファイルはいったん `<home>/data/tmp/` に置き、終わったら消す（起動時にも残りを消す）。
+  - 読めない形式は、結果を返し始める前に 400 `invalid_audio`。
+  - 応答は NDJSON（`application/x-ndjson`）で、1行に1つ：
+    - `{"type":"start","model","name","duration_ms"}`
+    - `{"type":"progress","position_ms"}`（約10秒ごと）
+    - `{"type":"segment","index","start_ms","end_ms","text","raw_text","decode_ms"}`（置換ルールを適用。空の結果は送らない）
+    - `{"type":"done","duration_ms","segments","skipped","decode_ms","elapsed_ms"}`（`skipped` は認識に失敗して飛ばした発話の数）
+    - `{"type":"error","code","message"}`
+  - 接続が切れたら処理をやめる。結果は履歴に入れない。テキストは `debug.log_transcripts` のときだけログに出す。
+- koe-client：`transcribe_file(bytes, name, model) -> FileJob`、`FileJob::next_event() -> FileEvent`。例 `examples/transcribe_file.rs`。
 
 ## 17. 未確定事項と要確認事項
 | 項目 | いつ確認するか |

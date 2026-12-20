@@ -11,7 +11,7 @@ use koe_core::paths::Home;
 
 use crate::logging::LogRing;
 use crate::state::{AppState, Inner};
-use crate::{admin, api, models, web};
+use crate::{admin, api, files, models, web};
 
 pub fn router(st: AppState) -> Router {
     let client = Router::new()
@@ -20,6 +20,11 @@ pub fn router(st: AppState) -> Router {
         .route("/stream", get(api::stream))
         .route("/capture", get(api::capture))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        // 音声ファイルの文字起こしは大きなファイルを受け付ける（本文は一時ファイルに書き出す）
+        .route(
+            "/transcribe/file",
+            post(files::transcribe_file).layer(DefaultBodyLimit::max(files::MAX_FILE_BYTES)),
+        )
         .route_layer(from_fn_with_state(st.clone(), api::client_guard));
 
     let admin_protected = Router::new()
@@ -65,6 +70,7 @@ pub async fn serve(home: Home, log_level: &str) -> anyhow::Result<()> {
         .context("server.bind / server.port が正しくありません")?;
     let st = Inner::new(home, cfg, ring)?;
 
+    files::clean_tmp(&st);
     models::spawn_autoload(&st);
 
     let listener = tokio::net::TcpListener::bind(addr)

@@ -120,16 +120,33 @@ pub async fn status(State(st): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
-/// wav を1発話として認識する
-pub async fn transcribe(State(st): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+#[derive(Deserialize)]
+pub struct TranscribeQuery {
+    /// 元のファイル名（形式の手がかり。省略可）
+    name: Option<String>,
+}
+
+/// 音声（wav、mp3、flac など）を1発話として認識する
+// 音声ファイル対応で変更：wav 以外の形式も受け付ける（wav は従来どおり hound で読む）
+pub async fn transcribe(
+    State(st): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<TranscribeQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     if st.queue.current_model().is_none() {
         return Err(ApiError::model_not_loaded());
     }
-    let samples =
-        tokio::task::spawn_blocking(move || audio::decode_wav_16k_mono(std::io::Cursor::new(body)))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(|e| ApiError::bad_request("invalid_audio", e.to_string()))?;
+    let ext = q.name.as_deref().and_then(|n| {
+        std::path::Path::new(n)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    });
+    let samples = tokio::task::spawn_blocking(move || {
+        audio::decode_bytes_16k_mono(body.to_vec(), ext.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::bad_request("invalid_audio", e.to_string()))?;
     if samples.is_empty() {
         return Err(ApiError::bad_request("invalid_audio", "音声が空です"));
     }
@@ -692,7 +709,7 @@ async fn handle_events(
                     .send(msg(json!({"type": "speech_start", "utt_id": id})))
                     .await;
             }
-            SegEvent::Utterance(samples) => {
+            SegEvent::Utterance { samples, .. } => {
                 let id = s.current_utt.take().unwrap_or_else(|| st.next_utt_id());
                 let audio_ms = samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
                 let _ = out

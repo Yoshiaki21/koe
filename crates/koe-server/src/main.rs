@@ -5,6 +5,7 @@ mod api;
 mod auth;
 mod bench;
 mod error;
+mod files;
 mod logging;
 mod models;
 mod server;
@@ -37,16 +38,22 @@ struct Cli {
 enum Command {
     /// サーバを起動する（既定）
     Serve,
-    /// 1ファイルを認識して標準出力に出す
+    /// 音声ファイル（wav、mp3、flac、ogg、m4a など）を認識して標準出力に出す。長いファイルは発話ごとに区切る
     Transcribe {
-        wav: PathBuf,
+        file: PathBuf,
         /// モデル（既定：config.toml の model.active）
         #[arg(long)]
         model: Option<String>,
         /// 推論スレッド数（既定：config.toml の model.num_threads）
         #[arg(long)]
         threads: Option<i32>,
-        /// 計測用：同じ音声を指定回数認識し、処理時間を標準エラーに出す
+        /// 出力の形式：text（発話ごとに1行）、srt（字幕）、tsv（開始秒・終了秒・テキスト）
+        #[arg(long, default_value = "text", value_parser = ["text", "srt", "tsv"])]
+        format: String,
+        /// 置換ルール（config.toml の postprocess）を適用する
+        #[arg(long)]
+        postprocess: bool,
+        /// 計測用：同じ音声を指定回数認識し、処理時間を標準エラーに出す（短いファイルだけ）
         #[arg(long, default_value_t = 1, hide = true)]
         repeat: u32,
     },
@@ -82,9 +89,11 @@ async fn main() -> Result<()> {
             ensure_downloaded(&home, &preset, true).await
         }
         Command::Transcribe {
-            wav,
+            file,
             model,
             threads,
+            format,
+            postprocess,
             repeat,
         } => {
             let cfg = config::load_or_create(&home.config_file())?;
@@ -92,9 +101,18 @@ async fn main() -> Result<()> {
                 &home,
                 model.as_deref().unwrap_or(&cfg.model.active),
             )?;
-            ensure_downloaded(&home, &preset, false).await?;
             let threads = threads.unwrap_or(cfg.model.num_threads);
-            transcribe(&home, &preset, &wav, threads, repeat).await
+            let opts = TranscribeOpts {
+                threads,
+                repeat,
+                format,
+                postprocess: postprocess.then_some(cfg.postprocess.replacements.clone()),
+                vad: cfg.vad.clone(),
+            };
+            // 長いファイル（または長さが分からないファイル）は VAD で区切るので、VAD のモデルも要る
+            let whole = fits_whole(&file);
+            ensure_downloaded(&home, &preset, !whole).await?;
+            transcribe(&home, &preset, &file, whole, opts).await
         }
         Command::Bench {
             dir,
@@ -159,35 +177,150 @@ pub(crate) async fn ensure_downloaded(
     Ok(())
 }
 
+/// 一度に認識する長さの上限（Kanaria の入力上限 約60秒より短く）
+const WHOLE_MAX_MS: u64 = 55_000;
+
+/// ファイル全体を一度に認識できるか（短いファイル）。フェーズ0の確認と同じ経路を保つため、短いものは区切らない
+fn fits_whole(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|f| audio::AudioStream::open(Box::new(f), ext.as_deref()).ok())
+        .and_then(|s| s.info.duration_ms)
+        .is_some_and(|ms| ms <= WHOLE_MAX_MS)
+}
+
+struct TranscribeOpts {
+    threads: i32,
+    repeat: u32,
+    format: String,
+    postprocess: Option<Vec<koe_core::postprocess::ReplaceRule>>,
+    vad: config::VadConfig,
+}
+
+// 音声ファイル対応で変更：wav 以外の形式と、VAD で区切った長いファイルの認識、出力の形式を足した
 async fn transcribe(
     home: &Home,
     preset: &koe_core::models::ModelPreset,
-    wav: &Path,
-    threads: i32,
-    repeat: u32,
+    path: &Path,
+    whole: bool,
+    opts: TranscribeOpts,
 ) -> Result<()> {
-    let samples = audio::read_wav_16k_mono(wav)?;
-    let audio_ms = samples.len() as u64 * 1000 / audio::SAMPLE_RATE as u64;
     let home = home.clone();
     let preset = preset.clone();
+    let path = path.to_path_buf();
     // 認識は CPU を占有するので、非同期のランタイムの外で実行する
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let pp =
+            koe_core::postprocess::PostProcessor::new(opts.postprocess.as_deref().unwrap_or(&[]))?;
         let t = Instant::now();
-        let eng = engine::create_engine(&home, &preset, threads)?;
+        let eng = engine::create_engine(&home, &preset, opts.threads)?;
         tracing::info!("モデルを読み込みました（{} ms）", t.elapsed().as_millis());
-        for i in 0..repeat.max(1) {
-            let tr = eng.transcribe(&samples)?;
-            if i == 0 {
-                println!("{}", tr.text);
+        let mut out = Output::new(&opts.format);
+        if whole {
+            let samples = audio::read_audio_16k_mono(&path)?;
+            let audio_ms = samples.len() as u64 * 1000 / audio::SAMPLE_RATE as u64;
+            for i in 0..opts.repeat.max(1) {
+                let tr = eng.transcribe(&samples)?;
+                if i == 0 {
+                    out.push(0, audio_ms, &pp.apply(&tr.text));
+                }
+                eprintln!(
+                    "audio_ms={} decode_ms={} rtf={:.4}",
+                    audio_ms,
+                    tr.decode_ms,
+                    tr.decode_ms as f64 / audio_ms.max(1) as f64
+                );
             }
+        } else {
+            let vad_model = koe_core::models::vad_model_path(&home);
+            let started = Instant::now();
+            let mut decode_ms = 0u64;
+            let mut failed = None;
+            let total = koe_core::longform::split_file(&path, &vad_model, &opts.vad, |ev| {
+                match ev {
+                    koe_core::longform::LongformEvent::Info(i) => {
+                        if let Some(d) = i.duration_ms {
+                            eprintln!("長さ {}。発話ごとに区切って認識します", fmt_dur(d));
+                        }
+                    }
+                    koe_core::longform::LongformEvent::Progress { position_ms } => {
+                        eprint!("\r{} まで処理しました   ", fmt_dur(position_ms));
+                    }
+                    koe_core::longform::LongformEvent::Piece(p) => match eng.transcribe(&p.samples)
+                    {
+                        Ok(tr) => {
+                            decode_ms += tr.decode_ms;
+                            out.push(p.start_ms, p.end_ms, &pp.apply(&tr.text));
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            return false;
+                        }
+                    },
+                }
+                true
+            })?;
+            eprintln!();
+            if let Some(e) = failed {
+                return Err(e.into());
+            }
+            let elapsed = started.elapsed().as_millis() as u64;
             eprintln!(
-                "audio_ms={} decode_ms={} rtf={:.4}",
-                audio_ms,
-                tr.decode_ms,
-                tr.decode_ms as f64 / audio_ms.max(1) as f64
+                "audio_ms={total} segments={} decode_ms={decode_ms} elapsed_ms={elapsed} rtf={:.4}",
+                out.count,
+                elapsed as f64 / total.max(1) as f64
             );
         }
+        out.finish();
         Ok(())
     })
     .await?
+}
+
+fn fmt_dur(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// 結果を形式に合わせて標準出力に出す（届いた順にすぐ出す）
+struct Output {
+    format: String,
+    count: usize,
+}
+
+impl Output {
+    fn new(format: &str) -> Self {
+        Self {
+            format: format.to_string(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, start_ms: u64, end_ms: u64, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.count += 1;
+        match self.format.as_str() {
+            "srt" => print!(
+                "{}",
+                koe_core::longform::srt_entry(self.count, start_ms, end_ms, text)
+            ),
+            "tsv" => println!(
+                "{:.2}\t{:.2}\t{text}",
+                start_ms as f64 / 1000.0,
+                end_ms as f64 / 1000.0
+            ),
+            _ => println!("{text}"),
+        }
+    }
+
+    fn finish(&self) {
+        if self.count == 0 {
+            eprintln!("認識できた発話はありませんでした");
+        }
+    }
 }

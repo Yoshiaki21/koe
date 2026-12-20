@@ -42,6 +42,7 @@
 ### 2. 技術スタック
 - 言語/フレームワーク: Rust stable 1.100（edition 2024）、Cargo workspace（resolver 3）
 - DB: なし（`data/` 配下の JSON ファイル）
+- 音声ファイル: symphonia 0.6（純 Rust。mp3/flac/ogg Vorbis/m4a AAC・ALAC/aiff/mkv。必要な形式だけ有効化）。wav はフェーズ0で確かめた hound のまま
 - 主要ライブラリ: sherpa-onnx 2.0.4（ASR と silero VAD。静的リンク。ビルド済みライブラリは `target/sherpa-onnx-prebuilt/` にキャッシュ）、axum 0.8（ws）、tokio 1.54、reqwest 0.13（rustls）、toml_edit 0.25、argon2 0.6、rust-embed 8、clap 4.6、hound 3.5、regex、tracing（+ tracing-appender）
 - WebUI: 素の HTML/JS/CSS（ビルド工程なし）。release ビルドで rust-embed により埋め込み（debug ビルドはディスクから読む）
 - 音声デバイス: cpal 0.18（Linux は `pipewire` 機能。出力デバイスを入力として開くとループバック。`sink_default` は既定の出力に追従）。`koe-audio` に閉じ込める
@@ -60,6 +61,8 @@
 | サーバ側の録音の枠（同時に1つ）・管理者の停止 | `crates/koe-server/src/state.rs`（`claim_capture` など）、`admin.rs`（devices / stop） |
 | 音声デバイスの列挙と録音（cpal） | `crates/koe-audio/src/lib.rs`（確認用の例：`examples/devices.rs`） |
 | 他アプリ用クライアント | `crates/koe-client/src/lib.rs`、使い方は `crates/koe-client/README.md`、例は `examples/listen.rs` |
+| ファイルの文字起こし API（`/transcribe/file`、NDJSON、一時ファイル） | `crates/koe-server/src/files.rs` |
+| 長い音声を発話ごとに区切る・srt の書式 | `crates/koe-core/src/longform.rs` |
 | 認識結果の後処理・履歴・デバッグ保存 | `crates/koe-server/src/state.rs`（`recognize_utterance`） |
 | ログ（ファイル・WebUI 用の直近ログ） | `crates/koe-server/src/logging.rs` |
 | bench / install-service | `crates/koe-server/src/bench.rs` / `service.rs` |
@@ -73,7 +76,7 @@
 | モデル・VAD のファイルの置き場所や URL | `crates/koe-core/src/models.rs` |
 | ダウンロード処理 | `crates/koe-core/src/download.rs` |
 | 認識エンジンを追加する | `crates/koe-core/src/engine/`（`AsrEngine` trait と `create_engine`） |
-| wav 読み書き・リサンプリング・`AudioSource` | `crates/koe-core/src/audio.rs` |
+| 音声ファイルの読み込み（wav は hound、他は symphonia。`AudioStream` で少しずつ）・リサンプリング・`AudioSource` | `crates/koe-core/src/audio.rs` |
 | 基準ディレクトリ（config/models/data/logs の場所） | `crates/koe-core/src/paths.rs` |
 | WebUI | `web/index.html`、`web/app.js`、`web/style.css`、`web/worklet.js`（マイク→16kHz s16le） |
 | bench 用音声 | `testdata/`（音声は git 管理外） |
@@ -91,6 +94,8 @@
 - 管理 API はクライアントトークンでは通さない。WebUI は Cookie セッション（HttpOnly、SameSite=Strict）
 - config.toml の書き戻しは変わった値だけ toml_edit で差し替える（手書きのコメントを残すため）
 - 認識結果のテキストは `debug.log_transcripts` のときだけログに出す
+- クライアントはモデルを指定できない。例外はファイルの文字起こしで、ロード済みのモデルから選べる（ロードはさせない。ユーザー決定）
+- ファイルの文字起こしは同時に1つ、発話ごとに認識キューへ積む（音声入力を長く待たせないため）
 - サーバ側の録音は WebSocket の接続と結びつける（接続が切れたら止める。クライアントが落ちてもマイクを開いたままにしないため）。ptt は `begin`〜`flush` の間だけ使う（音声が流れ続けるため）
 - koe-client は koe-core に依存しない（sherpa-onnx を FusenRust に持ち込まないため。デバイスは koe-audio で共用）
 - cpal のストリームは専用スレッドで持つ（OS によってはスレッドをまたげないため）
@@ -101,10 +106,11 @@
 cargo build --release
 ./target/release/koe --home <dir> serve                 # http://127.0.0.1:18790/
 ./target/release/koe --home <dir> download kanaria-v1-q8
-./target/release/koe --home <dir> transcribe a.wav [--model kanaria-v1-fp32] [--threads 4]
+./target/release/koe --home <dir> transcribe a.mp3 [--model kanaria-v1-fp32] [--threads 4] [--format text|srt|tsv]
 ./target/release/koe --home <dir> bench testdata/ --model kanaria-v1-q8 kanaria-v1-fp32
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo run -p koe-audio --example devices -- [mic|loopback] [デバイス ID]     # デバイスの一覧と2秒の録音
+cargo run -p koe-client --example transcribe_file -- a.mp3 --url http://127.0.0.1:18790 [--model …]
 cargo run -p koe-client --example listen -- --url http://127.0.0.1:18790 --source server-mic|server-loopback|local-mic [--mode ptt]
 cargo check --target x86_64-pc-windows-msvc -p koe-audio                       # Windows 向けの確認（koe-audio だけ通る）
 ```
@@ -122,6 +128,9 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 - PipeWire はストリームを閉じると「Device disconnected」のエラーを出す → koe-audio で止める途中のエラーは捨てている
 - 録音のテストは PipeWire の null sink（`pactl load-module module-null-sink`）と、そのモニターから作った仮想マイク（`module-remap-source`）に `pw-play --target` で流す（ユーザーのスピーカーで鳴らさない）。終わったら unload する
 - テストで自分のサーバを起動するときは、ユーザーが 18790 番で koe を動かしていることがあるので、別のポートの home を使う
+- **sherpa-onnx の LinearResampler に空の入力を渡すと、ときどき壊れた値（1e24 など）を返す**。空なら渡さない（Vorbis の最初のパケットで発覚。Haas v1.5 が NaN を出して JSON の解析に失敗した）
+- Opus は symphonia が読めない（ブラウザの録音の webm も Opus）
+- symphonia は「skipped junk」などの警告を大量に出す → ログのフィルタで `symphonia=error` にしている
 - 数字は漢数字、英字は小文字半角で出る（CER 計測時の表記揺れに注意）
 - LAN から http で WebUI を開くと、ブラウザがマイクとクリップボードを許可しない（secure context が必要）
 - ログのローテーションは UTC の日付で切り替わる（tracing-appender の仕様）
@@ -131,7 +140,8 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 - 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer に決定。SPEC.md を docs/ に移動
 - 2026-12-20: フェーズ1完了（ユーザー確認済み。VAD の区切りの調整は最後に行う）
 - 2026-12-20: フェーズ1.5完了（Haas-ja v1.0/v1.5、複数モデルのロード、比較モード。ユーザー確認済み）
-- 2026-12-20: フェーズ2実装（koe-audio、/capture、koe-client、WebUI の入力元）。ユーザー確認待ち
+- 2026-12-20: フェーズ2完了（koe-audio、/capture、koe-client、WebUI の入力元）。main にマージ
+- 2026-12-20: ファイルの文字起こし（mp3 などの読み込み、/transcribe/file、WebUI のファイルタブ）。ユーザー確認待ち
 
 ---
 

@@ -109,6 +109,8 @@ pub struct Inner {
     /// 直近に比較した発話の音声 (utt_id, 音声)
     compare_audio: Mutex<VecDeque<(u64, Vec<f32>)>>,
     capture: Mutex<Option<CaptureInfo>>,
+    /// ファイルの文字起こしは同時に1つまで
+    pub file_jobs: Arc<tokio::sync::Semaphore>,
     capture_counter: AtomicU64,
     utt_counter: AtomicU64,
     pub started: Instant,
@@ -135,6 +137,7 @@ impl Inner {
             models: Mutex::new(ModelRuntime::default()),
             compare_audio: Mutex::new(VecDeque::new()),
             capture: Mutex::new(None),
+            file_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             capture_counter: AtomicU64::new(0),
             utt_counter: AtomicU64::new(1),
             started: Instant::now(),
