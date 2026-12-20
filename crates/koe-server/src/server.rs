@@ -18,6 +18,7 @@ pub fn router(st: AppState) -> Router {
         .route("/status", get(api::status))
         .route("/transcribe", post(api::transcribe))
         .route("/stream", get(api::stream))
+        .route("/capture", get(api::capture))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .route_layer(from_fn_with_state(st.clone(), api::client_guard));
 
@@ -34,6 +35,8 @@ pub fn router(st: AppState) -> Router {
         .route("/events", get(admin::events))
         .route("/history", get(admin::history))
         .route("/compare/{utt_id}/save", post(admin::save_compare))
+        .route("/capture/devices", get(admin::capture_devices))
+        .route("/capture/stop", post(admin::stop_capture))
         .route_layer(from_fn_with_state(st.clone(), api::admin_guard));
 
     let admin_open = Router::new()

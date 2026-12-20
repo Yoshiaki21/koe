@@ -46,6 +46,7 @@ koe/
 ├─ crates/
 │  ├─ koe-core/            # エンジン、パイプライン、モデル管理、後処理、音声入力元の抽象化
 │  ├─ koe-server/          # バイナリ名 koe。axum サーバ、CLI、WebUI 埋め込み、認証
+│  ├─ koe-audio/           # cpal でのデバイスの列挙と録音（フェーズ2。server と client で共用）
 │  └─ koe-client/          # 他アプリ用の薄いクライアント（フェーズ2で本実装。フェーズ1では空でよい）
 ├─ web/                    # WebUI の静的ファイル（素の HTML/JS/CSS。ビルド工程なし）
 ├─ tools/                  # 補助スクリプト（フェーズ1.5で export_haas.py など）
@@ -272,10 +273,10 @@ encoder = "onnx/v1_0/encoder.onnx"
 - `CpalMicSource`：cpal で PC のマイクを開く。
 - `LoopbackSource`：再生中の音声を録音する。
   - Windows：WASAPI の出力デバイスを入力として開く（cpal はループバックモードに自動で切り替える）。DRM で保護された音声は録音できない。
-  - Linux：PipeWire または PulseAudio の `.monitor` ソースを開く。cpal 0.18 の `pulseaudio` または `pipewire` 機能で開けるかを、フェーズ2の最初に小さなプログラムで確認する。開けない場合は `pipewire` crate（stream.capture.sink）を使う。
+  - Linux：cpal 0.18 の `pipewire` 機能で、出力デバイスを入力として開く（確認済み）。
 - デバイスは WebUI の設定タブで選ぶ（クライアントからは指定できない）。
 - サーバのマイクを使うセッションは、同時に1つまで。使用中にもう1つ要求が来たら 409 を返す。
-- フェーズ2の API の案：`POST /capture/start`、`POST /capture/stop`、`WS /capture/events`（返すイベントは 11.3 と同じ形）。
+- API は WebSocket の接続と録音を結びつける形（`WS /api/v1/capture`）に決定した（16章 フェーズ2）。
 
 ---
 
@@ -391,11 +392,73 @@ koe install-service               systemd のユーザーユニットを作る�
 - モデルタブに、モデルごとの「メインにする」「追加でロード」「アンロード」と、メインの表示を追加する。
 
 ### フェーズ2：サーバ側での録音と FusenRust 連携
-- 12章の実装（マイクとループバック。Linux から先に作り、Windows はビルドして動作を確認）。
-- `koe-client` crate：トークン、録音の開始・停止、結果のストリームを扱う非同期クライアント。FusenRust が依存として使う。
-- 詳しい仕様は、フェーズ1.5が終わってから追記する。
+（2026-12-20 にユーザーと決定）
 
----
+#### 方針
+- 録音する場所は2通りとも使えるようにする：
+  - **サーバ側で録音**：koe を動かしている PC のマイク、または再生中の音声（ループバック）。koe と同じ PC のアプリ（FusenRust など）と WebUI から使う。
+  - **クライアント側で録音**：koe-client が自分の PC のマイクを開き、`/stream` に音声を送る。koe を別の PC で動かしている場合に使う。
+- このフェーズの範囲は koe-client まで（FusenRust への組み込みは FusenRust のリポジトリで別に行う）。
+
+#### 音声デバイス（新しい crate `koe-audio`）
+- cpal 0.18 でデバイスを列挙して開き、モノラルの f32 にして渡すだけの小さな crate。koe-server と koe-client の両方が使う（koe-client が sherpa-onnx に依存しないように、koe-core とは分ける）。
+- Linux：cpal の `pipewire` 機能を使う（フェーズ2の最初に確認済み。マイクも、出力デバイスを入力として開くループバックも動く。`sink_default` は既定の出力に追従する）。PipeWire が使えない環境では cpal の既定（ALSA）に切り替わり、ループバックは使えない。
+- Windows：WASAPI。出力デバイスを入力として開くとループバックになる（cpal が自動で切り替える）。
+- デバイスは cpal のデバイス ID（例：`pipewire:alsa_input.usb-…`）で指定する。空なら既定のデバイス。
+- サンプリングレートとチャンネル数はデバイスの既定のまま開き、モノラルへの変換（チャンネルの平均）は koe-audio、16kHz への変換は従来どおりサーバで行う。
+
+#### 設定（config.toml に追加）
+```toml
+[capture]                # サーバ側で録音するときのデバイス（WebUI の設定タブで選ぶ）
+mic_device = ""          # 空なら既定のマイク
+loopback_device = ""     # 空なら既定の出力（再生中の音声）
+```
+- 変更は次の録音の開始から反映する。
+
+#### API
+- `WS /api/v1/capture`（クライアントの認証。`/stream` と同じ）：サーバ側で録音するセッション。**WebSocket の接続と録音を結びつけ、接続が切れたら録音を止める**（クライアントが落ちてもマイクを開いたままにしないため）。
+  ```jsonc
+  {"type":"start","source":"mic","mode":"vad","levels":true}   // source: "mic" | "loopback"、levels は音量のイベントを受け取るか（既定 false）
+  {"type":"begin"}   // ptt：押し始め。ここから flush までの音声を1発話にする（サーバ側の録音は止まらずに流れるため、押していない間の音声は捨てる）
+  {"type":"flush"}   // ptt：離した
+  {"type":"stop"}    // 残っている音声を認識してから閉じる
+  ```
+  サーバからのイベントは 11.3 と同じ。加えて：
+  ```jsonc
+  {"type":"ready","model":"…","source":"mic","device":"USB Audio アナログステレオ"}
+  {"type":"level","rms":0.031}            // levels = true のとき約100msごと
+  {"type":"error","code":"capture_busy","message":"…"}   // 別のセッションが録音中（HTTP の 409 に相当）。この後に接続を閉じる
+  {"type":"error","code":"capture_failed","message":"…"} // デバイスを開けない、途中で切れた
+  {"type":"capture_stopped","reason":"admin"}            // 管理者が止めた
+  ```
+  - サーバ側の録音は同時に1つまで。音声のバイナリは受け付けない。
+  - 結果は認識履歴に入る（source は `capture-mic` / `capture-loopback`）。
+- `GET /admin/capture/devices`：マイクとループバックに使えるデバイスの一覧（`{"mic":[{"id","name"}],"loopback":[…],"backend":"PipeWire"}`）。
+- `POST /admin/capture/stop`：録音中のセッションを止める。
+- `GET /status` に `capture`（録音中なら `{"source","device","since"}`、なければ null）を追加する。
+
+#### koe-client（crate）
+- 非同期（tokio）。HTTP は reqwest 0.13、WebSocket は tokio-tungstenite 0.30（FusenRust の fusen-client と同じ。rustls）。
+- トークンは `Authorization: Bearer`。トークンなし（localhost の認証省略）でも使える。
+- 機能：
+  - `health()`、`status()`、`transcribe_wav(bytes)`
+  - `server_capture(source, mode)`：`/capture` を使う
+  - `stream(sample_rate, mode)`：`/stream` に自分で音声を送る（音声の出どころは呼び出し側）
+  - `local_mic(device, mode)`：koe-audio でこの PC のマイクを開き、`/stream` に送る（`mic` 機能。既定で有効。Android などでは外せる）
+  - いずれも同じセッションの型を返す：`next_event()` でイベントを受け取り、`flush()`・`stop()`（残りの結果を受け取ってから閉じる）・drop で切断。
+- イベントは型付きの enum（`Ready`、`SpeechStart`、`SpeechEnd`、`Final`、`Level`、`ModelChanged`、`ModelNotLoaded`、`CaptureStopped`、`Error`）。知らない種類は `Other` にして無視できるようにする。
+- 使い方の例：`crates/koe-client/examples/listen.rs`（`--url`、`--token`、`--source server-mic|server-loopback|local-mic`、`--mode vad|ptt`。結果を標準出力に出す）。
+
+#### WebUI
+- 音声入力タブに「入力元」を追加：ブラウザのマイク（従来）／サーバのマイク／再生中の音声。サーバ側の入力元は `/capture` を使い、音量メーターは `level` イベントで表示する。
+- 設定タブに録音デバイスの選択（マイク・ループバック）を追加。
+- 状態タブに録音中のセッションと「停止」ボタン。
+
+#### 完了条件
+- WebUI からサーバのマイク・再生中の音声で音声入力ができる（vad と ptt）。
+- 2つ目の録音の要求は `capture_busy` で断られ、接続を切ると録音が止まる。
+- koe-client の例で、サーバ側の録音・クライアント側の録音の両方で結果を受け取れる（トークンあり・なし）。
+- Windows 向けにビルドが通る（実機での動作確認はユーザーが行う）。
 
 ## 17. 未確定事項と要確認事項
 | 項目 | いつ確認するか |
@@ -405,5 +468,5 @@ koe install-service               systemd のユーザーユニットを作る�
 | `revision = "v1.0"` が Hugging Face に実在するか | フェーズ0 |
 | silero_vad.onnx の取得元 URL | フェーズ0 |
 | FusenRust のトークン形式とヘッダー名 | フェーズ1の開始時 |
-| cpal 0.18 で Linux の `.monitor` ソースを開けるか | フェーズ2の開始時 |
+| cpal 0.18 で Linux の `.monitor` ソースを開けるか | 解決済み（`pipewire` 機能で開ける。`pulseaudio` 機能でも `.monitor` を開けた） |
 | Haas-ja の ONNX 変換と、KDA の状態の扱い | 解決済み（sherpa-onnx 形式の変換版を使う） |

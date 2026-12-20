@@ -149,6 +149,12 @@ const saveCaret = () => { caret = { start: textArea.selectionStart, end: textAre
 for (const ev of ["keyup", "click", "select", "input", "blur"]) textArea.addEventListener(ev, saveCaret);
 
 $("#auto-copy").checked = localStorage.getItem("koe.autoCopy") === "1";
+// 入力元（音声入力タブだけ）：ブラウザのマイク、またはサーバ側の録音（/capture）
+$("#source").value = localStorage.getItem("koe.source") || "browser";
+$("#source").addEventListener("change", async (e) => {
+  localStorage.setItem("koe.source", e.target.value);
+  if (rec.running && rec.ui === UIS.input) { await stopRec(); await startRec(UIS.input); }
+});
 $("#auto-copy").addEventListener("change", (e) => localStorage.setItem("koe.autoCopy", e.target.checked ? "1" : "0"));
 for (const ui of Object.values(UIS)) {
   const key = "koe.mode." + ui.tab;
@@ -226,6 +232,10 @@ function onServerMessage(msg, ui) {
       if (live) setState(rec.mode === "ptt" && rec.pressed ? "speaking" : "waiting");
       addCompareResult(msg);
       break;
+    case "level":
+      if (live) $(ui.meter).style.width = Math.min(100, Math.sqrt(msg.rms) * 220) + "%";
+      break;
+    case "capture_stopped": banner("管理者がサーバでの録音を止めました"); break;
     case "model_changed": banner(""); if (ui.compare) loadModels(); break;
     case "model_not_loaded": banner("モデルがロードされていません。モデルタブでロードしてください。"); break;
     case "error": banner(`エラー：${msg.message}`); break;
@@ -236,6 +246,9 @@ async function startRec(ui) {
   if (rec.running) return;
   rec.ui = ui;
   rec.mode = $(ui.mode).value;
+  // フェーズ2：サーバ側の録音は /capture を使う（マイクを取得しない）
+  rec.source = ui.compare ? "browser" : $("#source").value;
+  if (rec.source !== "browser") return startServerCapture(ui);
   const ba = (config && config.browser_audio) || {};
   try {
     rec.stream = await navigator.mediaDevices.getUserMedia({
@@ -278,6 +291,21 @@ async function startRec(ui) {
   updatePttButtons();
 }
 
+function startServerCapture(ui) {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}${API}/capture`);
+  rec.ws = ws;
+  ws.onopen = () => ws.send(JSON.stringify({ type: "start", source: rec.source, mode: rec.mode, levels: true }));
+  ws.onmessage = (e) => { try { onServerMessage(JSON.parse(e.data), ui); } catch (err) { console.error(err); } };
+  // 録音できなかった（使用中など）ときはサーバが接続を閉じる。理由は error イベントで表示済み
+  ws.onclose = () => { if (rec.running && rec.ws === ws) cleanupRec(); };
+  rec.running = true;
+  $(ui.toggle).textContent = "停止";
+  $(ui.toggle).classList.add("recording");
+  setState("waiting");
+  updatePttButtons();
+}
+
 function cleanupRec() {
   const ui = rec.ui;
   rec.running = false;
@@ -311,6 +339,8 @@ function pttDown() {
   rec.pressed = true;
   $(rec.ui.ptt).classList.add("pressed");
   setState("speaking");
+  // サーバ側の録音は音声が流れ続けるので、押し始めを伝える
+  if (rec.source !== "browser" && rec.ws && rec.ws.readyState === WebSocket.OPEN) rec.ws.send(JSON.stringify({ type: "begin" }));
 }
 function pttUp() {
   if (!rec.pressed) return;
@@ -544,8 +574,29 @@ function setKey(obj, key, v) {
   ks.reduce((o, k) => o[k], obj)[last] = v;
 }
 
+// サーバで録音するデバイスの選択肢（設定の値が一覧にない場合も残す）
+async function loadCaptureDevices() {
+  let d;
+  try { d = await api("GET", "/admin/capture/devices"); }
+  catch (err) { $("#dev-note").textContent = "デバイスの一覧を取得できません：" + err.message; d = { mic: [], loopback: [], backend: "?" }; }
+  const fill = (sel, list, current) => {
+    const def = list.find((x) => x.default);
+    // PipeWire の既定は default_input などの別名なので、名前は出さない
+    const defName = def && !def.name.startsWith("default_") ? `（${def.name}）` : "";
+    const opts = [el("option", { value: "" }, "既定のデバイス" + defName)];
+    for (const x of list) if (!x.default) opts.push(el("option", { value: x.id }, x.name));
+    if (current && !list.some((x) => x.id === current)) opts.push(el("option", { value: current }, `見つかりません：${current}`));
+    sel.replaceChildren(...opts);
+    sel.value = current || "";
+  };
+  fill($("#dev-mic"), d.mic, config.capture.mic_device);
+  fill($("#dev-loopback"), d.loopback, config.capture.loopback_device);
+  if (d.backend !== "?") $("#dev-note").textContent = `音声のバックエンド：${d.backend}`;
+}
+
 async function loadConfig() {
   config = await api("GET", "/admin/config");
+  await loadCaptureDevices();
   for (const input of $$("#config-form [data-key]")) {
     const v = getKey(config, input.dataset.key);
     if (input.type === "checkbox") input.checked = !!v;
@@ -618,10 +669,19 @@ async function loadStatus() {
     ["直近の平均 RTF", s.recent.count ? s.recent.avg_rtf.toFixed(4) : "—"],
   ];
   $("#status-kv").replaceChildren(...kv.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
+  const c = s.capture;
+  $("#capture-info").textContent = c
+    ? `${c.source === "mic" ? "マイク" : "再生中の音声"}（${c.device || "開いています"}）を ${fmtTime(c.since)} から録音中`
+    : "録音していません";
+  $("#capture-stop").classList.toggle("hidden", !c);
   $("#recent-rows").replaceChildren(...s.recent.items.map((r) => el("tr", {},
     el("td", {}, "#" + r.utt_id), el("td", {}, r.model), el("td", {}, `${(r.audio_ms / 1000).toFixed(1)}秒`),
     el("td", {}, `${r.decode_ms} ms`), el("td", {}, r.rtf.toFixed(4)))));
 }
+$("#capture-stop").addEventListener("click", async () => {
+  try { await api("POST", "/admin/capture/stop"); } catch (err) { banner(err.message); }
+  setTimeout(() => loadStatus().catch(() => {}), 300);
+});
 setInterval(() => { if (currentTab === "status" && !$("#app").classList.contains("hidden")) loadStatus().catch(() => {}); }, 3000);
 
 // ------------------------------------------------------------------

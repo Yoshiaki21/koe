@@ -1,0 +1,16 @@
+[package]
+name = "koe-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+# Linux は PipeWire を使う（出力デバイスを入力として開くループバックのため。フェーズ2で確認）
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { workspace = true, features = ["pipewire"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal.workspace = true

@@ -17,6 +17,7 @@ clap.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+koe-audio = { path = "../koe-audio" }
 koe-core = { path = "../koe-core" }
 mime_guess.workspace = true
 rust-embed.workspace = true

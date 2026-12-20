@@ -287,6 +287,37 @@ pub async fn put_config(
 }
 
 // ----------------------------------------------------------------------
+// サーバ側の録音
+// ----------------------------------------------------------------------
+
+/// マイクとループバックに使えるデバイスの一覧
+pub async fn capture_devices() -> Result<Json<serde_json::Value>, ApiError> {
+    let list = tokio::task::spawn_blocking(koe_audio::list_devices)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::internal(format!("デバイスの一覧を取得できません: {e}")))?;
+    let devs = |v: &[koe_audio::DeviceInfo]| {
+        v.iter()
+            .map(|d| json!({"id": d.id, "name": d.name, "default": d.is_default}))
+            .collect::<Vec<_>>()
+    };
+    Ok(Json(json!({
+        "backend": list.backend,
+        "mic": devs(&list.mic),
+        "loopback": devs(&list.loopback),
+    })))
+}
+
+/// 録音中のセッションを止める
+pub async fn stop_capture(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let stopped = st.stop_capture();
+    if stopped {
+        tracing::info!("管理者がサーバ側の録音を止めました");
+    }
+    Json(json!({"ok": true, "stopped": stopped}))
+}
+
+// ----------------------------------------------------------------------
 // 比較モード
 // ----------------------------------------------------------------------
 

@@ -72,6 +72,20 @@ pub struct HistoryEntry {
     pub decode_ms: u64,
 }
 
+/// サーバ側で録音しているセッション（同時に1つまで）
+#[derive(Debug, Clone, Serialize)]
+pub struct CaptureInfo {
+    pub source: &'static str,
+    /// デバイスの表示名（開くまでは空）
+    pub device: String,
+    pub since: DateTime<Local>,
+    /// 枠を取るたびに変わる番号（古いセッションが新しい枠を書き換えないように）
+    #[serde(skip)]
+    pub slot: u64,
+    #[serde(skip)]
+    pub cancel: CancellationToken,
+}
+
 /// ダウンロード中・ロード中などの、ファイルからは分からないモデルの状態
 #[derive(Default)]
 pub struct ModelRuntime {
@@ -94,6 +108,8 @@ pub struct Inner {
     pub models: Mutex<ModelRuntime>,
     /// 直近に比較した発話の音声 (utt_id, 音声)
     compare_audio: Mutex<VecDeque<(u64, Vec<f32>)>>,
+    capture: Mutex<Option<CaptureInfo>>,
+    capture_counter: AtomicU64,
     utt_counter: AtomicU64,
     pub started: Instant,
 }
@@ -118,6 +134,8 @@ impl Inner {
             logs,
             models: Mutex::new(ModelRuntime::default()),
             compare_audio: Mutex::new(VecDeque::new()),
+            capture: Mutex::new(None),
+            capture_counter: AtomicU64::new(0),
             utt_counter: AtomicU64::new(1),
             started: Instant::now(),
         }))
@@ -204,6 +222,52 @@ impl Inner {
             h.push_back(entry);
         }
         Ok(ev)
+    }
+
+    /// サーバ側の録音の枠を取る。使用中なら None
+    pub fn claim_capture(&self, source: &'static str, cancel: CancellationToken) -> Option<u64> {
+        let mut c = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_some() {
+            return None;
+        }
+        let slot = self.capture_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        *c = Some(CaptureInfo {
+            source,
+            device: String::new(),
+            since: Local::now(),
+            slot,
+            cancel,
+        });
+        Some(slot)
+    }
+
+    pub fn set_capture_device(&self, slot: u64, device: &str) {
+        let mut c = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(info) = c.as_mut().filter(|i| i.slot == slot) {
+            info.device = device.to_string();
+        }
+    }
+
+    pub fn release_capture(&self) {
+        *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn capture_info(&self) -> Option<CaptureInfo> {
+        self.capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 管理者が録音を止める。録音中でなければ false
+    pub fn stop_capture(&self) -> bool {
+        match self.capture_info() {
+            Some(c) => {
+                c.cancel.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     /// 比較モード：1発話をロード済みの全モデルで認識し、compare イベントを返す（履歴には入れない）

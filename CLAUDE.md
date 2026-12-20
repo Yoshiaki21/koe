@@ -32,7 +32,7 @@
 ## 構成
 
 ### 1. プロジェクト概要
-日本語音声認識モデル Kanaria を sherpa-onnx 経由で Rust から使う、ローカル動作の音声入力サーバ `koe`。WebUI と HTTP/WebSocket API を持つ。
+日本語音声認識モデル Kanaria / Haas-ja を sherpa-onnx 経由で Rust から使う、ローカル動作の音声入力サーバ `koe`。WebUI と HTTP/WebSocket API を持つ。
 
 - 目的: ローカルで高速・高精度な日本語音声入力。FusenRust など他アプリからも使う
 - 想定ユーザー: 個人（LAN 内まで。インターネット公開は対象外）
@@ -44,6 +44,8 @@
 - DB: なし（`data/` 配下の JSON ファイル）
 - 主要ライブラリ: sherpa-onnx 2.0.4（ASR と silero VAD。静的リンク。ビルド済みライブラリは `target/sherpa-onnx-prebuilt/` にキャッシュ）、axum 0.8（ws）、tokio 1.54、reqwest 0.13（rustls）、toml_edit 0.25、argon2 0.6、rust-embed 8、clap 4.6、hound 3.5、regex、tracing（+ tracing-appender）
 - WebUI: 素の HTML/JS/CSS（ビルド工程なし）。release ビルドで rust-embed により埋め込み（debug ビルドはディスクから読む）
+- 音声デバイス: cpal 0.18（Linux は `pipewire` 機能。出力デバイスを入力として開くとループバック。`sink_default` は既定の出力に追従）。`koe-audio` に閉じ込める
+- koe-client: reqwest 0.13 ＋ tokio-tungstenite 0.30（rustls）。FusenRust の fusen-client と同じ構成にそろえた
 - 認識エンジン: `sherpa-transducer` のみ（ユーザー決定）。Kanaria は `model_type = "transducer"`、Haas-ja は sherpa-onnx 形式の変換版を `"nemo_transducer"`・`feature_dim = 128` で読む（自前の変換や ort は使わない）
 
 ### 3. ディレクトリ構造 / Critical Paths（最重要）
@@ -54,6 +56,10 @@
 | API のルートを追加する | `crates/koe-server/src/server.rs`（ルーティング）、`api.rs`（クライアント API・WS）、`admin.rs`（管理 API） |
 | 認証（トークン・パスワード・セッション・localhost 判定） | `crates/koe-server/src/auth.rs`、ミドルウェアは `api.rs` の `client_guard` / `admin_guard` |
 | モデルのロード・取得・状態・state.json | `crates/koe-server/src/models.rs` |
+| WS のセッション（/stream と /capture 共通の `run_session`、サーバ側の録音） | `crates/koe-server/src/api.rs` |
+| サーバ側の録音の枠（同時に1つ）・管理者の停止 | `crates/koe-server/src/state.rs`（`claim_capture` など）、`admin.rs`（devices / stop） |
+| 音声デバイスの列挙と録音（cpal） | `crates/koe-audio/src/lib.rs`（確認用の例：`examples/devices.rs`） |
+| 他アプリ用クライアント | `crates/koe-client/src/lib.rs`、使い方は `crates/koe-client/README.md`、例は `examples/listen.rs` |
 | 認識結果の後処理・履歴・デバッグ保存 | `crates/koe-server/src/state.rs`（`recognize_utterance`） |
 | ログ（ファイル・WebUI 用の直近ログ） | `crates/koe-server/src/logging.rs` |
 | bench / install-service | `crates/koe-server/src/bench.rs` / `service.rs` |
@@ -70,7 +76,6 @@
 | wav 読み書き・リサンプリング・`AudioSource` | `crates/koe-core/src/audio.rs` |
 | 基準ディレクトリ（config/models/data/logs の場所） | `crates/koe-core/src/paths.rs` |
 | WebUI | `web/index.html`、`web/app.js`、`web/style.css`、`web/worklet.js`（マイク→16kHz s16le） |
-| 他アプリ用クライアント | `crates/koe-client/`（フェーズ2で実装） |
 | bench 用音声 | `testdata/`（音声は git 管理外） |
 | フェーズごとの報告 | `docs/progress/phase-N.md` |
 
@@ -86,6 +91,9 @@
 - 管理 API はクライアントトークンでは通さない。WebUI は Cookie セッション（HttpOnly、SameSite=Strict）
 - config.toml の書き戻しは変わった値だけ toml_edit で差し替える（手書きのコメントを残すため）
 - 認識結果のテキストは `debug.log_transcripts` のときだけログに出す
+- サーバ側の録音は WebSocket の接続と結びつける（接続が切れたら止める。クライアントが落ちてもマイクを開いたままにしないため）。ptt は `begin`〜`flush` の間だけ使う（音声が流れ続けるため）
+- koe-client は koe-core に依存しない（sherpa-onnx を FusenRust に持ち込まないため。デバイスは koe-audio で共用）
+- cpal のストリームは専用スレッドで持つ（OS によってはスレッドをまたげないため）
 
 ### 5. よく使うコマンド
 
@@ -96,6 +104,9 @@ cargo build --release
 ./target/release/koe --home <dir> transcribe a.wav [--model kanaria-v1-fp32] [--threads 4]
 ./target/release/koe --home <dir> bench testdata/ --model kanaria-v1-q8 kanaria-v1-fp32
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo run -p koe-audio --example devices -- [mic|loopback] [デバイス ID]     # デバイスの一覧と2秒の録音
+cargo run -p koe-client --example listen -- --url http://127.0.0.1:18790 --source server-mic|server-loopback|local-mic [--mode ptt]
+cargo check --target x86_64-pc-windows-msvc -p koe-audio                       # Windows 向けの確認（koe-audio だけ通る）
 ```
 - 開発中は `--home` でリポジトリ外を指定する（`target/release/` にモデルや data が溜まらないように）
 - WebUI の変更を release バイナリで確かめるときは再ビルドが必要（埋め込みのため）
@@ -107,16 +118,20 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 - `haas-ja-v1.5-int8` は第三者の非公式変換。公式の `Haas-ja-v1.5-ONNX` は sherpa-onnx 形式ではないので読めない
 - v1.5 の FP32 は sherpa-onnx 形式のものがないので入れていない（自前の変換はしないとユーザー決定。公式の変換が出たらプリセットに追加する）
 - モデル取得では GET を先にまとめて送らない（読むまでの間に CDN に接続を切られる）。サイズは HEAD で調べる
+- Linux のビルドには `libpipewire-0.3` の開発用ファイルと clang が要る（cpal の pipewire 機能）
+- PipeWire はストリームを閉じると「Device disconnected」のエラーを出す → koe-audio で止める途中のエラーは捨てている
+- 録音のテストは PipeWire の null sink（`pactl load-module module-null-sink`）と、そのモニターから作った仮想マイク（`module-remap-source`）に `pw-play --target` で流す（ユーザーのスピーカーで鳴らさない）。終わったら unload する
 - テストで自分のサーバを起動するときは、ユーザーが 18790 番で koe を動かしていることがあるので、別のポートの home を使う
 - 数字は漢数字、英字は小文字半角で出る（CER 計測時の表記揺れに注意）
 - LAN から http で WebUI を開くと、ブラウザがマイクとクリップボードを許可しない（secure context が必要）
 - ログのローテーションは UTC の日付で切り替わる（tracing-appender の仕様）
-- reqwest の既定 TLS は aws-lc-rs。Windows ビルドで cmake/NASM が要る可能性（未確認）
+- reqwest の既定 TLS は aws-lc-rs。Linux から Windows 向けにはビルドできない（aws-lc-sys が MSVC の C コンパイラを要る）。Windows では cmake/NASM が要る可能性（未確認）
 
 ### 7. 変更履歴（任意）
 - 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer に決定。SPEC.md を docs/ に移動
 - 2026-12-20: フェーズ1完了（ユーザー確認済み。VAD の区切りの調整は最後に行う）
-- 2026-12-20: フェーズ1.5実装（Haas-ja v1.0/v1.5、複数モデルのロード、比較モード）。自前変換・OrtTdtEngine は不要と決定。ユーザー確認待ち
+- 2026-12-20: フェーズ1.5完了（Haas-ja v1.0/v1.5、複数モデルのロード、比較モード。ユーザー確認済み）
+- 2026-12-20: フェーズ2実装（koe-audio、/capture、koe-client、WebUI の入力元）。ユーザー確認待ち
 
 ---
 

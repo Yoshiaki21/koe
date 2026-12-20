@@ -29,6 +29,10 @@ replacements = [         # 上から順に適用する。regex = true なら正�
   # { from = "くろーど", to = "Claude", regex = false },
 ]
 
+[capture]                # サーバ側で録音するときのデバイス（WebUI の設定タブで選ぶ。空なら既定）
+mic_device = ""
+loopback_device = ""     # 再生中の音声（既定は既定の出力に追従）
+
 [browser_audio]          # WebUI からマイクを取得するときの既定値（WebUI で切り替え可能）
 echo_cancellation = false
 noise_suppression = true
@@ -60,6 +64,7 @@ pub struct Config {
     pub model: ModelConfig,
     pub vad: VadConfig,
     pub postprocess: PostprocessConfig,
+    pub capture: CaptureConfig,
     pub browser_audio: BrowserAudioConfig,
     pub debug: DebugConfig,
     pub auth: AuthConfig,
@@ -94,6 +99,14 @@ pub struct VadConfig {
 #[serde(default)]
 pub struct PostprocessConfig {
     pub replacements: Vec<ReplaceRule>,
+}
+
+/// サーバ側で録音するデバイス（cpal のデバイス ID。空なら既定）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CaptureConfig {
+    pub mic_device: String,
+    pub loopback_device: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

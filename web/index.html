@@ -39,6 +39,13 @@
   <section data-panel="input" class="panel">
     <div class="card controls">
       <button id="rec-toggle" class="primary big">開始</button>
+      <label>入力元
+        <select id="source">
+          <option value="browser">ブラウザのマイク</option>
+          <option value="mic">サーバのマイク</option>
+          <option value="loopback">サーバで再生中の音声</option>
+        </select>
+      </label>
       <label>モード
         <select id="mode">
           <option value="vad">自動で区切る（VAD）</option>
@@ -152,6 +159,14 @@
         <button type="button" id="rule-add">ルールを追加</button>
       </div>
       <div class="card">
+        <h3>サーバで録音するデバイス <span class="muted">（次の録音から有効）</span></h3>
+        <div class="grid">
+          <label>マイク <select data-key="capture.mic_device" id="dev-mic"></select></label>
+          <label>再生中の音声（ループバック） <select data-key="capture.loopback_device" id="dev-loopback"></select></label>
+        </div>
+        <p class="muted" id="dev-note"></p>
+      </div>
+      <div class="card">
         <h3>ブラウザの音声処理（マイク取得時）</h3>
         <label class="inline"><input type="checkbox" data-key="browser_audio.echo_cancellation"> エコー除去</label>
         <label class="inline"><input type="checkbox" data-key="browser_audio.noise_suppression"> ノイズ抑制</label>
@@ -199,6 +214,11 @@
   <section data-panel="status" class="panel hidden">
     <div class="card">
       <dl class="kv" id="status-kv"></dl>
+    </div>
+    <div class="card">
+      <h3>サーバでの録音</h3>
+      <div class="row"><span id="capture-info" class="muted">録音していません</span>
+        <button id="capture-stop" class="danger hidden">停止</button></div>
     </div>
     <div class="card">
       <h3>直近の処理時間</h3>
