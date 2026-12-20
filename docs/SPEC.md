@@ -129,7 +129,7 @@ threshold = 0.5
 min_silence_ms = 500     # この長さの無音で発話の終わりとみなす
 min_speech_ms = 250      # これより短い発話は捨てる
 max_utterance_sec = 30   # これを超えたら強制的に区切る（Kanaria の入力上限は約60秒）
-pre_roll_ms = 200        # 発話の始まりの前に含める音声
+pre_roll_ms = 400        # 発話の始まりの前に含める音声（min_silence_ms より短くする）
 
 [postprocess]
 replacements = [         # 上から順に適用する。regex = true なら正規表現として扱う

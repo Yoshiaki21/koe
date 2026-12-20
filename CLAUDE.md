@@ -120,6 +120,7 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 
 ### 6. 既知の制約・注意点
 - **sherpa-onnx の VAD は大きな塊を一度に渡すと区切りを誤る**。必ず 512 サンプルずつ `accept_waveform` する
+- VAD の `pre_roll_ms` は 400（200 だと語頭が欠けた。`min_silence_ms` より短く保つ）。`threshold` を下げると遅れが増え、0.2 以下は雑音で発話が終わらなくなる（計測は docs/progress/vad-tuning.md）
 - Kanaria は長い発話（数十秒）だと後半の句読点が消える。短く区切るほうがよい
 - Haas-ja v1.0 は発話の直前の無音が短いと最初の語を落とす → プリセットの `pad_ms = 300` で前後に無音を足している
 - `haas-ja-v1.5-int8` は第三者の非公式変換。公式の `Haas-ja-v1.5-ONNX` は sherpa-onnx 形式ではないので読めない
