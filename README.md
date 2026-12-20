@@ -1,1 +1,185 @@
 # koe
+
+ローカルで動く日本語の音声入力サーバです。日本語の音声認識モデル **Kanaria** と **Haas-ja** を [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) で動かします。ブラウザの WebUI、コマンドライン、HTTP/WebSocket API から使えます。
+
+- 音声はすべて手元の PC で処理します（クラウドには送りません）
+- 実行ファイルは1つです（WebUI を埋め込み、sherpa-onnx を静的リンク）
+- 実行ファイルのあるフォルダの外にはファイルを書きません（持ち運べる構成）
+- Linux（PipeWire）と Windows で動作を確認しています
+
+## できること
+
+- **音声入力**：話すと発話ごとに文字になり、テキストエリアのカーソル位置に入ります
+  - **自動で区切る（VAD）**か、**押している間だけ（Push-to-talk）**を選べます
+  - 入力元は3つから選べます
+    - ブラウザのマイク
+    - サーバの PC のマイク
+    - サーバの PC で再生中の音声（動画や会議の音声を文字にする）
+- **ファイルの文字起こし**：wav、mp3、flac、ogg（Vorbis）、m4a（AAC・ALAC）、aiff、mkv に対応
+  - 長いファイルは発話ごとに区切り、時刻付きで出力します
+  - テキスト（.txt）と字幕（.srt）で保存できます
+- **複数のモデルを同時にロード**し、同じ発話の結果を並べて比べられます（比較モード）
+- **置換ルール**：よく誤認識する語を直します（正規表現も使えます）
+- **他のアプリから使う**：トークン認証つきの API と、Rust のクライアント（`koe-client`）があります
+
+## モデル
+
+WebUI の「モデル」タブ、または `koe download <ID>` で Hugging Face から取得します。
+
+| ID | モデル | 備考 |
+|---|---|---|
+| `kanaria-v1-q8` | Kanaria v1.0（INT8） | 既定。速くて軽い |
+| `kanaria-v1-fp32` | Kanaria v1.0（FP32） | |
+| `haas-ja-v1-int8` | Haas-ja v1.0（INT8） | sherpa-onnx 形式に変換されたもの |
+| `haas-ja-v1-fp32` | Haas-ja v1.0（FP32） | 同上。ファイルが大きい（約 2.5GB） |
+| `haas-ja-v1.5-int8` | Haas-ja v1.5（INT8） | 第三者による非公式の変換 |
+
+- 発話の区切りに使う VAD のモデル（silero VAD）は、初回に自動で取得します
+- 各モデルのライセンスは、配布元の Hugging Face のページで確認してください
+
+## ビルド
+
+Rust（stable）が必要です。
+
+### Linux
+
+PipeWire の開発用ファイルと clang が必要です。
+
+```bash
+# Arch / CachyOS
+sudo pacman -S pipewire clang
+# Debian / Ubuntu
+sudo apt install libpipewire-0.3-dev clang
+
+cargo build --release
+```
+
+### Windows
+
+[Build Tools for Visual Studio](https://visualstudio.microsoft.com/ja/downloads/) を入れます。インストール時に「**C++ によるデスクトップ開発**」を選んでください。
+
+```powershell
+cargo build --release
+```
+
+ビルドすると `target/release/koe`（Windows では `koe.exe`）ができます。
+
+## はじめかた
+
+1. 実行ファイルを好きなフォルダに置きます。設定やモデルは、このフォルダの中に作られます。Windows では書き込みできる場所に置いてください。
+2. サーバを起動します。
+   ```bash
+   ./koe            # または ./koe serve
+   ```
+3. ブラウザで http://127.0.0.1:18790/ を開きます。
+4. 「モデル」タブで、モデルを取得してロードします。初めてなら `kanaria-v1-q8` がおすすめです。
+5. 「音声入力」タブで「開始」を押して話します。
+
+終了は Ctrl+C です。閉じない接続が残っていても5秒で終わり、もう一度 Ctrl+C を押せばすぐに終わります。
+
+## WebUI
+
+| タブ | 内容 |
+|---|---|
+| 音声入力 | 開始・停止、Push-to-talk（スペースキーでも操作できる）、入力元の選択、音量メーター、結果のテキストエリア、自動コピー、履歴 |
+| ファイル | 音声ファイルの文字起こし。モデルはロード済みのものから選ぶ。時刻付きの結果、全文コピー、.txt・.srt で保存 |
+| 比較 | ロード済みの全モデルで同じ発話を認識して並べる。正解を入れて保存すれば bench の評価データになる |
+| モデル | 取得・ロード・アンロード。「メインとしてロード」したモデルが音声入力と API で使われる |
+| トークン | 他のアプリ用のトークンの発行と無効化 |
+| 設定 | VAD の調整、置換ルール、ブラウザの音声処理、サーバ側で録音するデバイス、管理用パスワードなど |
+| 状態 | キューの長さ、処理時間、サーバ側の録音、ログ |
+
+### LAN の別の PC やスマホから使う
+
+1. `config.toml` の `[server] bind` を `"0.0.0.0"` にして、サーバを起動し直します。
+2. WebUI の「設定」で**管理用パスワード**を設定します。LAN から WebUI を開くにはログインが必要です。
+
+LAN から `http://` で開いた場合、ブラウザはマイクとクリップボードの使用を許可しません。これは安全な接続（https）を求めるブラウザの仕様です。その場合は、入力元に「サーバのマイク」を選ぶか、ファイルの文字起こしを使ってください。
+
+インターネットへの公開は想定していません。
+
+## コマンドライン
+
+```bash
+koe serve                                    # サーバを起動（既定）
+koe transcribe 会議.mp3                       # 文字起こしして標準出力へ
+koe transcribe 会議.mp3 --format srt > 会議.srt   # 字幕（text / srt / tsv）
+koe transcribe a.wav --model kanaria-v1-fp32 --postprocess   # モデルの指定、置換ルールの適用
+koe download haas-ja-v1-int8                 # モデルを取得するだけ
+koe bench testdata/ --model kanaria-v1-q8 haas-ja-v1-int8    # 精度（CER）と速さ（RTF）を測る
+koe install-service                          # systemd のユーザーユニットを作る（Linux）
+```
+
+- 共通のオプション
+  - `--home <dir>`：設定・モデル・データの置き場所を変えます（既定は実行ファイルのあるフォルダ）
+  - `--log-level`：ログの詳細度
+- `bench` の入力：`<dir>/*.wav` と、同じ名前の `*.txt`（正解のテキスト）を用意します
+- `install-service` の後は、次で有効にします
+  ```bash
+  systemctl --user daemon-reload && systemctl --user enable --now koe
+  ```
+
+## 他のアプリから使う
+
+WebUI の「トークン」タブでトークンを発行し、`Authorization: Bearer <トークン>` を付けて呼びます。
+同じ PC からのアクセス（localhost）は、トークンなしでも使えます。`[auth] allow_localhost_without_login` で切り替えられます。
+
+```bash
+# 短い音声を1発話として認識
+curl -H "Authorization: Bearer koe_..." --data-binary @a.mp3 \
+  "http://127.0.0.1:18790/api/v1/transcribe?name=a.mp3"
+
+# 長いファイルを発話ごとに認識（結果は1行に1つの JSON で順に返る）
+curl -N -H "Authorization: Bearer koe_..." --data-binary @会議.mp3 \
+  "http://127.0.0.1:18790/api/v1/transcribe/file?name=会議.mp3"
+```
+
+主な API：
+
+| API | 内容 |
+|---|---|
+| `GET /api/v1/health` | 動作確認（認証なし） |
+| `GET /api/v1/status` | メインモデル、キューの長さ、サーバ側の録音の状態 |
+| `POST /api/v1/transcribe` | 短い音声ファイルを認識 |
+| `POST /api/v1/transcribe/file` | 長い音声ファイルを発話ごとに認識（NDJSON） |
+| `WS /api/v1/stream` | クライアントから音声（PCM。例：16kHz・s16le・モノラル）を送り、結果を受け取る |
+| `WS /api/v1/capture` | サーバの PC で録音して、結果を受け取る |
+
+詳しくは [docs/SPEC.md](docs/SPEC.md) の11章と16章を見てください。
+
+### Rust から（koe-client）
+
+```toml
+[dependencies]
+koe-client = { git = "https://github.com/Yoshiaki21/koe" }
+```
+
+使い方は [crates/koe-client/README.md](crates/koe-client/README.md) にあります。動く例もあります。
+
+```bash
+cargo run -p koe-client --example listen -- --source server-mic
+cargo run -p koe-client --example transcribe_file -- 会議.mp3
+```
+
+## ファイルの置き場所
+
+すべて実行ファイルのあるフォルダ（または `--home`）の中に作られます。
+
+```
+koe/
+├─ koe(.exe)
+├─ config.toml      設定（初回起動時に作る。手で書いたコメントは残る）
+├─ models/          取得したモデル
+├─ data/            トークン（ハッシュ）、管理用パスワード（ハッシュ）、状態など
+└─ logs/            ログ（日ごとに切り替え）
+```
+
+- 認識結果のテキストと音声は、ログに出しません
+  - 出すのは、デバッグ用の設定（`[debug]`）を有効にしたときだけです
+- 例外は、`install-service` が作る systemd のユニット（`~/.config/systemd/user/koe.service`）です
+
+## 知っておくとよいこと
+
+- 数字は漢数字（例：十八）、英字は小文字で出ることがあります
+- Kanaria は数十秒続く長い発話だと、後半の句読点が抜けやすくなります。短めに区切るほうが精度が上がります
+- Opus（`.opus`、ブラウザで録音した `.webm` など）は読めません。wav や mp3 に変換してください

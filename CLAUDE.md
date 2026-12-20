@@ -142,7 +142,8 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 - 2026-12-20: フェーズ1完了（ユーザー確認済み。VAD の区切りの調整は最後に行う）
 - 2026-12-20: フェーズ1.5完了（Haas-ja v1.0/v1.5、複数モデルのロード、比較モード。ユーザー確認済み）
 - 2026-12-20: フェーズ2完了（koe-audio、/capture、koe-client、WebUI の入力元）。main にマージ
-- 2026-12-20: ファイルの文字起こし（mp3 などの読み込み、/transcribe/file、WebUI のファイルタブ）。ユーザー確認待ち
+- 2026-12-20: ファイルの文字起こし（mp3 などの読み込み、/transcribe/file、WebUI のファイルタブ）と Ctrl+C の修正。Windows・CachyOS でユーザー確認済み。main にマージ
+- 2026-12-20: README.md に使い方をまとめた（機能・CLI・API を変えたら README も直す）
 
 ---
 
