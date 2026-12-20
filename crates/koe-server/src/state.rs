@@ -101,6 +101,7 @@ pub struct Inner {
     pub queue: RecognitionQueue,
     pub tokens: TokenStore,
     pub admin: AdminAuth,
+    pub web: WebOptions,
     pub history: Mutex<VecDeque<HistoryEntry>>,
     pub client_events: broadcast::Sender<ClientEvent>,
     pub admin_events: broadcast::Sender<AdminEvent>,
@@ -120,14 +121,42 @@ pub struct Inner {
 
 pub type AppState = Arc<Inner>;
 
+/// WebUI と管理の出し方（serve の引数・環境変数で決まる。デプロイ対応で追加）
+#[derive(Debug, Clone)]
+pub struct WebOptions {
+    /// WebUI を置くパス（"/" か "/admin" など。末尾の / なし）
+    pub webui_path: String,
+    /// 管理用パスワードが必須か（なければ WebUI と管理 API を出さない。localhost でも認証を省略しない）
+    pub require_admin_password: bool,
+}
+
+impl Default for WebOptions {
+    fn default() -> Self {
+        Self {
+            webui_path: "/".into(),
+            require_admin_password: false,
+        }
+    }
+}
+
 impl Inner {
-    pub fn new(home: Home, config: Config, logs: LogRing) -> anyhow::Result<AppState> {
+    pub fn new(
+        home: Home,
+        config: Config,
+        logs: LogRing,
+        web: WebOptions,
+        env_password: Option<&str>,
+    ) -> anyhow::Result<AppState> {
         let data = home.data_dir();
         std::fs::create_dir_all(&data)?;
         let postprocess = PostProcessor::new(&config.postprocess.replacements)?;
+        let mut admin = AdminAuth::load(data.join("admin.json"))?;
+        // パスワード必須のモードでは、環境変数のパスワードだけを使う
+        admin.use_env_password(env_password, web.require_admin_password)?;
         Ok(Arc::new(Self {
             tokens: TokenStore::load(data.join("tokens.json"))?,
-            admin: AdminAuth::load(data.join("admin.json"))?,
+            admin,
+            web,
             home,
             config: RwLock::new(config),
             postprocess: RwLock::new(Arc::new(postprocess)),

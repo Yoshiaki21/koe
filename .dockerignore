@@ -6,3 +6,5 @@ models/
 data/
 logs/
 config.toml
+# パスワードが入る設定はイメージのビルドに送らない
+**/.env

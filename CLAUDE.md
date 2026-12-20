@@ -35,7 +35,7 @@
 日本語音声認識モデル Kanaria / Haas-ja を sherpa-onnx 経由で Rust から使う、ローカル動作の音声入力サーバ `koe`。WebUI と HTTP/WebSocket API を持つ。
 
 - 目的: ローカルで高速・高精度な日本語音声入力。FusenRust など他アプリからも使う
-- 想定ユーザー: 個人（LAN 内まで。インターネット公開は対象外）
+- 想定ユーザー: 個人。通常は LAN 内まで。インターネット公開はデプロイ B（Caddy＋Let's Encrypt、/admin はパスワード必須のモード）だけ（ユーザー決定）
 - 仕様は `docs/SPEC.md`、作業ルールは `指示書.md`（フェーズ制・ポータブル構成・コーディング規約など。**作業前に必ず読む**）
 - 進捗報告は `docs/progress/phase-N.md`。フェーズの終わりにユーザーの確認を待つ
 
@@ -101,6 +101,7 @@
 - サーバ側の録音は WebSocket の接続と結びつける（接続が切れたら止める。クライアントが落ちてもマイクを開いたままにしないため）。ptt は `begin`〜`flush` の間だけ使う（音声が流れ続けるため）
 - koe-client は koe-core に依存しない（sherpa-onnx を FusenRust に持ち込まないため。デバイスは koe-audio で共用）
 - 開いたままの接続（SSE・WS・ファイルの文字起こし）は `Inner::shutdown` で閉じる。axum の graceful shutdown は接続が全部閉じるまで待つため（新しく常時接続を足すときは必ずこれを見る）。残っても5秒か2回目の Ctrl+C で終了
+- パスワード必須のモード（`KOE_ADMIN_REQUIRE_PASSWORD`）：管理用パスワードは環境変数 `KOE_ADMIN_PASSWORD` だけ（12 文字以上、admin.json は無視）。なければ WebUI・管理 API は 404。localhost でも省略しない（公開するため）。WebUI は `KOE_WEBUI_PATH`（/admin）に置き、アセットは相対パスで読む
 - コンテナでは `KOE_BIND` / `KOE_PORT` で待ち受けを上書きする（config.toml は書き換えない）。ホストのネットワーク（host）で動かす（localhost の認証省略と、LXC の中から管理するため）
 - サーバ側の録音をコンテナでするには、ホストの `pipewire-0` ソケットを `/run/koe/` に渡し、`UserNS=keep-id` で UID をそろえる。イメージには `pipewire-bin`（client.conf のため）が要る
 - cpal のストリームは専用スレッドで持つ（OS によってはスレッドをまたげないため）

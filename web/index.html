@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>koe</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
@@ -232,6 +232,7 @@
     </form>
     <div class="card">
       <h3>管理用パスワード</h3>
+      <p id="pw-fixed" class="muted hidden">パスワードは環境変数 KOE_ADMIN_PASSWORD（.env）で決まっています。変えるときは .env を直して、コンテナを作り直してください。</p>
       <form id="password-form" class="grid">
         <label id="pw-current-label">今のパスワード <input type="password" id="pw-current" autocomplete="current-password"></label>
         <label>新しいパスワード（8文字以上） <input type="password" id="pw-new" autocomplete="new-password"></label>
@@ -265,6 +266,6 @@
   </section>
 </main>
 
-<script src="/app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

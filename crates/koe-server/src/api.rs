@@ -56,13 +56,31 @@ pub async fn client_guard(
     Err(ApiError::unauthorized())
 }
 
+/// 管理を出してよいか：パスワード必須のモードでパスワードがなければ、管理 API も WebUI もないものとして 404
+pub fn admin_hidden(st: &AppState) -> bool {
+    st.web.require_admin_password && !st.admin.password_set()
+}
+
+/// デプロイ対応で追加：パスワード必須のモードで、パスワードがなければ管理 API を 404 にする
+pub async fn admin_gate(
+    State(st): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if admin_hidden(&st) {
+        return Err(ApiError::not_found("見つかりません"));
+    }
+    Ok(next.run(req).await)
+}
+
 /// 管理 API の認証：localhost の省略か、管理者のセッション。クライアントトークンでは通さない
 pub async fn admin_guard(
     State(st): State<AppState>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if local_bypass(&st, &req) {
+    // パスワード必須のモードでは、localhost でも認証を省略しない
+    if !st.web.require_admin_password && local_bypass(&st, &req) {
         return Ok(next.run(req).await);
     }
     if !auth::same_origin(req.headers()) {

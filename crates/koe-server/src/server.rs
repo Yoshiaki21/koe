@@ -5,12 +5,13 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, post, put};
 use koe_core::paths::Home;
 
 use crate::logging::LogRing;
-use crate::state::{AppState, Inner};
+use crate::state::{AppState, Inner, WebOptions};
 use crate::{admin, api, files, models, web};
 
 /// Ctrl+C の後、接続が閉じるのを待つ時間
@@ -55,12 +56,27 @@ pub fn router(st: AppState) -> Router {
     let v1 = Router::new()
         .route("/health", get(api::health))
         .merge(client)
-        .nest("/admin", admin_protected.merge(admin_open));
+        // パスワード必須のモードでパスワードがなければ、管理 API はすべて 404
+        .nest(
+            "/admin",
+            admin_protected
+                .merge(admin_open)
+                .route_layer(from_fn_with_state(st.clone(), api::admin_gate)),
+        );
 
-    Router::new()
-        .nest("/api/v1", v1)
-        .fallback(get(web::static_file))
-        .with_state(st)
+    let router = Router::new().nest("/api/v1", v1);
+    // デプロイ対応で変更：WebUI を / 以外（/admin など）にも置けるようにした
+    let path = st.web.webui_path.clone();
+    let router = if path == "/" {
+        router.fallback(get(web::static_file))
+    } else {
+        router
+            .route(&path, get(web::redirect_to_slash))
+            .route(&format!("{path}/"), get(web::static_file))
+            .route(&format!("{path}/{{*file}}"), get(web::static_file))
+            .fallback(|| async { (StatusCode::NOT_FOUND, "見つかりません") })
+    };
+    router.with_state(st)
 }
 
 /// 終了の合図：Ctrl+C（SIGINT）か SIGTERM（systemd・podman・docker の停止）
@@ -86,19 +102,61 @@ async fn shutdown_signal() {
     }
 }
 
-/// `bind` / `port` は config.toml より優先する（引数か環境変数 KOE_BIND / KOE_PORT）。config.toml には書き戻さない
-pub async fn serve(
-    home: Home,
-    log_level: &str,
-    bind: Option<String>,
-    port: Option<u16>,
-) -> anyhow::Result<()> {
+/// serve の引数（環境変数でも指定できる。コンテナ向け）。config.toml より優先し、書き戻さない
+#[derive(Debug, Clone, clap::Parser)]
+pub struct ServeOptions {
+    /// 待ち受けるアドレス（config.toml の server.bind より優先）
+    #[arg(long, env = "KOE_BIND")]
+    pub bind: Option<String>,
+    /// 待ち受けるポート（config.toml の server.port より優先）
+    #[arg(long, env = "KOE_PORT")]
+    pub port: Option<u16>,
+    /// WebUI を置くパス（例 /admin）。/ 以外にすると、それ以外のパス（/ を含む）は API を除いて 404
+    #[arg(long, env = "KOE_WEBUI_PATH", default_value = "/")]
+    pub webui_path: String,
+    /// 管理用パスワードを必須にする：パスワード（環境変数 KOE_ADMIN_PASSWORD）がなければ WebUI と管理 API を出さず、
+    /// localhost でも認証を省略しない
+    #[arg(long, env = "KOE_ADMIN_REQUIRE_PASSWORD", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub admin_require_password: bool,
+}
+
+/// WebUI のパスを "/" か "/xxx"（末尾の / なし）にそろえる
+fn normalize_webui_path(p: &str) -> anyhow::Result<String> {
+    let p = p.trim().trim_end_matches('/');
+    if p.is_empty() {
+        return Ok("/".into());
+    }
+    let ok = p.starts_with('/')
+        && p[1..].split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        && !(p == "/api" || p.starts_with("/api/"));
+    if !ok {
+        anyhow::bail!(
+            "KOE_WEBUI_PATH が正しくありません: {p}（例 /admin。英数字・-・_ だけ。/api は使えない）"
+        );
+    }
+    Ok(p.to_string())
+}
+
+pub async fn serve(home: Home, log_level: &str, opts: ServeOptions) -> anyhow::Result<()> {
     let ring = LogRing::new();
     let _guard = crate::logging::init_server(log_level, &home.logs_dir(), &ring)
         .context("ログを初期化できません")?;
     let cfg = koe_core::config::load_or_create(&home.config_file())?;
-    let bind = bind.unwrap_or_else(|| cfg.server.bind.clone());
-    let port = port.unwrap_or(cfg.server.port);
+    let bind = opts.bind.unwrap_or_else(|| cfg.server.bind.clone());
+    let port = opts.port.unwrap_or(cfg.server.port);
+    let web = WebOptions {
+        webui_path: normalize_webui_path(&opts.webui_path)?,
+        require_admin_password: opts.admin_require_password,
+    };
+    // パスワードは引数では受け取らない（ps などで見えるため）。環境変数だけ
+    let env_password = std::env::var("KOE_ADMIN_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty());
     // IPv6 のアドレスは [] で囲む
     let host = if bind.contains(':') && !bind.starts_with('[') {
         format!("[{bind}]")
@@ -108,7 +166,7 @@ pub async fn serve(
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .context("server.bind / server.port（または KOE_BIND / KOE_PORT）が正しくありません")?;
-    let st = Inner::new(home, cfg, ring)?;
+    let st = Inner::new(home, cfg, ring, web, env_password.as_deref())?;
 
     files::clean_tmp(&st);
     models::spawn_autoload(&st);
@@ -120,7 +178,18 @@ pub async fn serve(
         "koe {} を起動しました: http://{addr}/",
         env!("CARGO_PKG_VERSION")
     );
-    if !addr.ip().is_loopback() && !st.admin.password_set() {
+    if st.web.webui_path != "/" {
+        tracing::info!("WebUI は {}/ にあります", st.web.webui_path);
+    }
+    if st.web.require_admin_password {
+        if st.admin.password_set() {
+            tracing::info!("管理用パスワードが必須のモードです（WebUI と管理 API を使えます）");
+        } else {
+            tracing::info!(
+                "管理用パスワードが必須のモードで、パスワードがないので WebUI と管理 API は使えません（KOE_ADMIN_PASSWORD で設定）"
+            );
+        }
+    } else if !addr.ip().is_loopback() && !st.admin.password_set() {
         tracing::warn!(
             "LAN に公開していますが、管理用パスワードが未設定です。LAN からの管理はできません"
         );
@@ -151,4 +220,20 @@ pub async fn serve(
     })
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_webui_path;
+
+    #[test]
+    fn webui_path() {
+        assert_eq!(normalize_webui_path("/").unwrap(), "/");
+        assert_eq!(normalize_webui_path("").unwrap(), "/");
+        assert_eq!(normalize_webui_path("/admin/").unwrap(), "/admin");
+        assert_eq!(normalize_webui_path("/a/b-c_d").unwrap(), "/a/b-c_d");
+        for bad in ["admin", "/api", "/api/x", "/a//b", "/a b", "/../x"] {
+            assert!(normalize_webui_path(bad).is_err(), "{bad}");
+        }
+    }
 }

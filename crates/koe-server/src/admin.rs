@@ -30,14 +30,17 @@ pub async fn session_info(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Json<serde_json::Value> {
-    let local =
-        st.config().auth.allow_localhost_without_login && auth::is_local_request(&addr, &headers);
+    let local = !st.web.require_admin_password
+        && st.config().auth.allow_localhost_without_login
+        && auth::is_local_request(&addr, &headers);
     let logged_in = auth::same_origin(&headers) && st.admin.session_valid(&headers);
     Json(json!({
         "admin": local || logged_in,
         "localhost_bypass": local,
         "logged_in": logged_in,
         "password_set": st.admin.password_set(),
+        // 環境変数で決まっていて、WebUI からは変えられない
+        "password_fixed": st.admin.password_fixed(),
     }))
 }
 
@@ -84,7 +87,10 @@ pub async fn login(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     tracing::info!("管理者がログインしました");
     Ok((
-        [(header::SET_COOKIE, auth::session_cookie(&sid))],
+        [(
+            header::SET_COOKIE,
+            auth::session_cookie(&sid, auth::via_https(&headers)),
+        )],
         Json(json!({"ok": true})),
     )
         .into_response())
@@ -112,6 +118,12 @@ pub async fn set_password(
     State(st): State<AppState>,
     Json(req): Json<PasswordReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if st.admin.password_fixed() {
+        return Err(ApiError::conflict(
+            "password_fixed",
+            "管理用パスワードは環境変数 KOE_ADMIN_PASSWORD で決まっています。変えるときはそちらを直して再起動してください",
+        ));
+    }
     if req.new.chars().count() < MIN_PASSWORD_LEN {
         return Err(ApiError::bad_request(
             "weak_password",

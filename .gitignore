@@ -7,3 +7,6 @@ config.toml
 testdata/*
 !testdata/.gitkeep
 !testdata/README.md
+
+# デプロイの設定（パスワードやドメインが入る）
+.env

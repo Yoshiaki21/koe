@@ -21,6 +21,8 @@ pub const TOKEN_PREFIX: &str = "koe_";
 pub const SESSION_COOKIE: &str = "koe_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// 環境変数で渡す管理用パスワードの最短の長さ（インターネットに公開する構成で使うため長めにする）
+pub const MIN_ENV_PASSWORD_LEN: usize = 12;
 
 fn random_hex(bytes: usize) -> anyhow::Result<String> {
     let mut b = vec![0u8; bytes];
@@ -172,6 +174,10 @@ struct AdminFile {
 pub struct AdminAuth {
     path: PathBuf,
     file: Mutex<AdminFile>,
+    /// 環境変数 KOE_ADMIN_PASSWORD のパスワード（argon2 のハッシュ。メモリ上だけ）。あれば admin.json より優先
+    env_hash: Option<String>,
+    /// true なら admin.json のパスワードを使わない（管理はパスワード必須のモードで、環境変数だけを使う）
+    env_only: bool,
     sessions: Mutex<HashMap<String, Instant>>,
     /// ログインの照合を1つずつにする（失敗時の待ち時間の間も持ち続ける）
     pub login_lock: tokio::sync::Mutex<()>,
@@ -187,28 +193,62 @@ impl AdminAuth {
         Ok(Self {
             path,
             file: Mutex::new(file),
+            env_hash: None,
+            env_only: false,
             sessions: Mutex::new(HashMap::new()),
             login_lock: tokio::sync::Mutex::new(()),
         })
     }
 
-    pub fn password_set(&self) -> bool {
+    /// デプロイ対応で追加：環境変数のパスワードを使う（`env_only` なら admin.json のパスワードは無視する）
+    pub fn use_env_password(
+        &mut self,
+        password: Option<&str>,
+        env_only: bool,
+    ) -> anyhow::Result<()> {
+        self.env_only = env_only;
+        if let Some(pw) = password {
+            if pw.chars().count() < MIN_ENV_PASSWORD_LEN {
+                anyhow::bail!(
+                    "KOE_ADMIN_PASSWORD は {MIN_ENV_PASSWORD_LEN} 文字以上にしてください（インターネットに公開することがあるため）"
+                );
+            }
+            let hash = Argon2::default()
+                .hash_password(pw.as_bytes())
+                .map_err(|e| anyhow::anyhow!("パスワードをハッシュ化できません: {e}"))?
+                .to_string();
+            self.env_hash = Some(hash);
+        }
+        Ok(())
+    }
+
+    /// パスワードが環境変数で決まっているか（WebUI から変えられない）
+    pub fn password_fixed(&self) -> bool {
+        self.env_hash.is_some() || self.env_only
+    }
+
+    /// 今使うパスワードのハッシュ
+    fn current_hash(&self) -> Option<String> {
+        if let Some(h) = &self.env_hash {
+            return Some(h.clone());
+        }
+        if self.env_only {
+            return None;
+        }
         self.file
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .password_hash
-            .is_some()
+            .clone()
+    }
+
+    pub fn password_set(&self) -> bool {
+        self.current_hash().is_some()
     }
 
     /// パスワードを確かめる（CPU を使うので spawn_blocking から呼ぶ）
     pub fn verify_password(&self, password: &str) -> bool {
-        let Some(hash) = self
-            .file
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .password_hash
-            .clone()
-        else {
+        let Some(hash) = self.current_hash() else {
             return false;
         };
         Argon2::default()
@@ -277,11 +317,21 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-pub fn session_cookie(sid: &str) -> String {
+/// `secure` なら https でだけ送る Cookie にする（https の中継の後ろで動くとき）
+pub fn session_cookie(sid: &str, secure: bool) -> String {
     format!(
-        "{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        SESSION_TTL.as_secs()
+        "{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        SESSION_TTL.as_secs(),
+        if secure { "; Secure" } else { "" }
     )
+}
+
+/// https の中継（Caddy など）を通ったリクエストか（X-Forwarded-Proto: https）
+pub fn via_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
 pub fn clear_session_cookie() -> String {
@@ -372,6 +422,28 @@ mod tests {
             h.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
         }
         h
+    }
+
+    #[test]
+    fn env_password() {
+        let dir = std::env::temp_dir().join(format!("koe-auth-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // admin.json のパスワードは、パスワード必須のモードでは使わない
+        let mut a = AdminAuth::load(dir.join("admin.json")).unwrap();
+        a.set_password("file-password").unwrap();
+        a.use_env_password(None, true).unwrap();
+        assert!(!a.password_set() && a.password_fixed());
+        // 短い環境変数のパスワードは断る
+        assert!(a.use_env_password(Some("short-pw"), true).is_err());
+        a.use_env_password(Some("long-enough-password"), true)
+            .unwrap();
+        assert!(a.verify_password("long-enough-password"));
+        assert!(!a.verify_password("file-password"));
+        // 通常のモードで環境変数がなければ admin.json を使う
+        let mut b = AdminAuth::load(dir.join("admin.json")).unwrap();
+        b.use_env_password(None, false).unwrap();
+        assert!(b.verify_password("file-password") && !b.password_fixed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

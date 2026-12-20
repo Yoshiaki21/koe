@@ -1,15 +1,26 @@
-# koe の前に置く https の中継（LAN 内だけ。証明書は Caddy の自前の認証局で発行する）
+# koe の前に置く https の中継。Let's Encrypt で証明書を自動で取る（HTTP-01 / TLS-ALPN-01）。
+# インターネットから 80 番と 443 番でこの LXC に届くようにしておくこと。
 {
-	# http→https の転送はしない（80 番を使わない）
-	auto_https disable_redirects
-	# コンテナの中で OS に認証局を入れようとしない
-	skip_install_trust
+	# Let's Encrypt に登録するメールアドレス（期限切れの通知など）
+	email {$ACME_EMAIL}
 }
 
-https://{$KOE_HOST}:{$KOE_HTTPS_PORT} {
-	tls internal
-	reverse_proxy 127.0.0.1:{$KOE_PORT} {
-		# ファイルの文字起こしの結果（NDJSON）を届いたところから返す
-		flush_interval -1
+{$KOE_DOMAIN} {
+	# koe に渡すのは API と管理画面だけ。それ以外（/ を含む）は 404
+	@koe path /api/* /admin /admin/*
+	handle @koe {
+		reverse_proxy 127.0.0.1:{$KOE_PORT} {
+			# ファイルの文字起こしの結果（NDJSON）を届いたところから返す
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
 	}
 }

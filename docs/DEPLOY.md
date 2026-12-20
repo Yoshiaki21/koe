@@ -7,8 +7,9 @@ koe の使い方は大きく2つあります。それぞれに合わせた構成
 | 動かす場所 | CachyOS（デスクトップ） | Proxmox VE の LXC コンテナ |
 | 仕組み | podman（rootless）＋ systemd のユーザーサービス（Quadlet） | docker compose |
 | マイク | **この PC のマイク・再生中の音声**（サーバ側の録音）、またはブラウザのマイク | **クライアント側のマイク**（FusenRust・koe-client・ブラウザ）。サーバには音声デバイスがない |
-| 接続 | `http://127.0.0.1:18790/`（この PC だけ） | `http://<LXC の IP>:18790/`（LAN）。ブラウザのマイクを使うなら https の中継（任意） |
-| 認証 | localhost なので省略できる | トークン（API）と管理用パスワード（WebUI） |
+| 接続 | `http://127.0.0.1:18790/`（この PC だけ） | `https://<ドメイン>/api/v1`（Let's Encrypt。インターネットに公開） |
+| WebUI | `http://127.0.0.1:18790/` | `https://<ドメイン>/admin/`（`.env` に管理用パスワードを書いたときだけ） |
+| 認証 | localhost なので省略できる | トークン（API）と管理用パスワード（管理画面） |
 
 使うファイル（すべて `deploy/` にあります）：
 
@@ -18,8 +19,8 @@ koe の使い方は大きく2つあります。それぞれに合わせた構成
 | `.dockerignore` | イメージのビルドで送らないファイル（リポジトリの直下） | A・B |
 | `deploy/podman/koe.container` | systemd のユーザーサービス（Quadlet） | A |
 | `deploy/docker/compose.yaml` | docker compose の定義 | B |
-| `deploy/docker/.env.example` | compose の設定の見本（`.env` にコピー） | B |
-| `deploy/docker/Caddyfile` | https の中継（Caddy）の設定 | B（任意） |
+| `deploy/docker/.env.example` | compose の設定の見本（`.env` にコピー）。ドメイン・管理用パスワードなど | B |
+| `deploy/docker/Caddyfile` | https の中継（Caddy。Let's Encrypt）の設定 | B |
 
 ---
 
@@ -34,6 +35,9 @@ koe の使い方は大きく2つあります。それぞれに合わせた構成
 | `KOE_BIND` | （config.toml の値。初期値 `127.0.0.1`） | 待ち受けるアドレス。config.toml より優先される |
 | `KOE_PORT` | （config.toml の値。初期値 `18790`） | 待ち受けるポート |
 | `TZ` | `Asia/Tokyo` | ログや履歴の時刻 |
+| `KOE_WEBUI_PATH` | `/` | WebUI を置くパス（例 `/admin`）。`/` 以外にすると、それ以外のパスは API を除いて 404 |
+| `KOE_ADMIN_REQUIRE_PASSWORD` | `false` | `true` なら管理用パスワードが必須。パスワードがなければ WebUI と管理 API は 404。localhost でも認証を省略しない。パスワードは `KOE_ADMIN_PASSWORD` だけを使う |
+| `KOE_ADMIN_PASSWORD` | （なし） | 管理用パスワード（12 文字以上）。あれば常にこれを使い、WebUI からは変えられない |
 
 - コンテナの停止（SIGTERM）で、接続中のセッションを閉じてすぐに終了します。
 - ビルドには数分〜20分ほどかかります（Rust のコンパイルと、sherpa-onnx のライブラリの取得のため。ネットワークが必要）。
@@ -127,10 +131,29 @@ systemctl --user status koe
 
 ## B. Proxmox VE の LXC（docker compose）
 
-koe を LAN のサーバに置き、マイクはクライアント側で使う構成です。
+koe をサーバに置き、**ドメイン＋ Let's Encrypt の https** で使う構成です。マイクはクライアント側で使います。
 
-- クライアント（FusenRust・koe-client・ブラウザ）が録音し、音声を API（`/api/v1/stream`）で送ります。
+- クライアント（FusenRust・koe-client・ブラウザ）が録音し、音声を API（`https://<ドメイン>/api/v1/stream`）で送ります。
+- 管理画面（今の WebUI）は `https://<ドメイン>/admin/` です。普段は使わないので、**`.env` に管理用パスワードを書いたときだけ**開けます。パスワードが空なら `/admin` と管理 API は 404 です。
+- トップ（`https://<ドメイン>/`）など、API と `/admin` 以外は 404 です。
 - サーバには音声デバイスがないので、「サーバのマイク」「サーバの再生中の音声」は使えません（`capture_failed` になります）。
+
+```
+クライアント ──https──> ルーター（80/443 を転送）──> LXC：Caddy（証明書・https）──> koe（127.0.0.1:18790）
+```
+
+**この構成は koe をインターネットに公開します。** 認証は次の2つです。
+
+- API：トークン（256 ビットの乱数。WebUI で発行）
+- 管理画面：パスワード（12 文字以上。使うときだけ設定）
+
+ログインに失敗すると1秒待たせ、照合は1回ずつ行うので、総当たりは遅くなります。それでも、パスワードは長くランダムなものにしてください。
+
+### B-0. 必要なもの
+
+- ドメイン（例 `koe.example.com`）と、その DNS の A レコード（ご自宅の公開 IP。IP が変わるなら DDNS）。
+- ルーターのポート転送：**80 番と 443 番**を LXC の IP に転送します。Let's Encrypt の確認（HTTP-01 / TLS-ALPN-01）と https に使います。
+- LAN の中からもドメインで開く場合：ルーターがヘアピン NAT（LAN から自分の公開 IP に戻れる）に対応しているか、LAN の DNS でドメインを LXC の IP に向けます。
 
 ### B-1. LXC コンテナを作る（Proxmox VE の画面）
 
@@ -172,110 +195,84 @@ docker run --rm hello-world     # 動作確認
 ```bash
 git clone https://github.com/Yoshiaki21/koe.git /opt/koe
 cd /opt/koe/deploy/docker
-cp .env.example .env              # 必要なら編集（ポート・タイムゾーンなど）
+cp .env.example .env && chmod 600 .env
+nano .env                         # KOE_DOMAIN、ACME_EMAIL、KOE_ADMIN_PASSWORD（初期設定のため）を書く
 docker compose up -d --build      # 初回はビルドに 10〜20 分
 docker compose ps
-docker compose logs -f koe        # 「koe 0.1.0 を起動しました: http://0.0.0.0:18790/」が出れば OK
+docker compose logs -f            # koe：「起動しました」、caddy：「certificate obtained successfully」が出れば OK
 ```
 
-ビルドは LXC の中で行わず、CachyOS で作ったイメージを送ることもできます（CPU が同じ x86_64 の場合）。
+`.env` の項目：
 
-```bash
-# CachyOS で
-podman build -t localhost/koe:latest -f deploy/Containerfile .
-podman save localhost/koe:latest | ssh root@<LXC の IP> docker load
-# LXC で（--build を付けない）
-cd /opt/koe/deploy/docker && docker compose up -d
-```
+| 項目 | 内容 |
+|---|---|
+| `KOE_DOMAIN` | 使うドメイン（例 `koe.example.com`） |
+| `ACME_EMAIL` | Let's Encrypt に登録するメールアドレス（証明書の期限切れの通知など） |
+| `KOE_ADMIN_PASSWORD` | 管理用パスワード（12 文字以上）。**管理画面を使うときだけ書く**。空なら `/admin` は 404。例：`openssl rand -base64 24` で作る |
+| `KOE_BIND` | koe の待ち受け。既定 `127.0.0.1`（Caddy からだけ）。LAN から http でも直接使うなら `0.0.0.0` |
+| `KOE_PORT` / `TZ` | koe のポート（既定 18790）とタイムゾーン |
 
-### B-4. 初期設定
+- 証明書は Caddy が自動で取得・更新します（`caddy-data` のボリュームに保存）。
+- ビルドを LXC の中で行わず、CachyOS で作ったイメージを送ることもできます（CPU が同じ x86_64 の場合）。
+  ```bash
+  # CachyOS で
+  podman build -t localhost/koe:latest -f deploy/Containerfile .
+  podman save localhost/koe:latest | ssh root@<LXC の IP> docker load
+  # LXC で（--build を付けない）
+  cd /opt/koe/deploy/docker && docker compose up -d
+  ```
 
-LAN から WebUI を管理するには、**管理用パスワード**が必要です。パスワードは localhost からしか設定できません。次のどちらかで設定します。
+### B-4. 初期設定（管理画面）
 
-**方法1：SSH のポート転送で、自分の PC から localhost として開く（おすすめ）**
+1. `.env` に `KOE_ADMIN_PASSWORD` を書いて `docker compose up -d` を実行します（B-3 で書いていれば不要）。
+2. ブラウザで `https://<ドメイン>/admin/` を開き、パスワードでログインします。
+3. 「モデル」タブで、モデルを取得してロードします（初めてなら `kanaria-v1-q8`）。ロードしたモデルは、次に起動したときも自動でロードされます。
+4. 「トークン」タブで、クライアント用のトークンを発行します。アプリや端末ごとに分けておくと、1つだけ無効にできます。
+5. 終わったら `.env` の `KOE_ADMIN_PASSWORD` を空に戻し、`docker compose up -d` を実行します（`/admin` が 404 になります）。
 
-```bash
-# 自分の PC で（LXC に SSH でログインできるようにしておく）
-ssh -L 18790:127.0.0.1:18790 root@<LXC の IP>
-```
-
-この SSH を開いたまま、自分の PC のブラウザで http://127.0.0.1:18790/ を開きます（ログイン不要で全部操作できます）。次の3つを行います。
-
-1. 「設定」で管理用パスワード（8 文字以上）を設定する
-2. 「モデル」でモデルを取得してロードする
-3. 「トークン」でクライアント用のトークンを発行する（FusenRust 用など、アプリごとに分けるのがおすすめ）
-
-> Debian のテンプレートは、root のパスワードでの SSH ログインを受け付けません。公開鍵を登録するか、一般ユーザーを作ってください。
-
-**方法2：LXC のシェルでパスワードだけ設定し、LAN のブラウザからログインする**
-
-```bash
-# LXC の中で（pct enter <CTID>）
-read -rs -p "管理用パスワード（8文字以上）: " PW; echo
-curl -s -X PUT -H 'Content-Type: application/json' -d "{\"new\":\"$PW\"}" http://127.0.0.1:18790/api/v1/admin/password; echo
-unset PW
-```
-
-その後、LAN の PC のブラウザで `http://<LXC の IP>:18790/` を開いてログインし、モデルのロードとトークンの発行を行います。
+- パスワードは `.env` の値だけが使われます（WebUI からは変えられません）。変えるときは `.env` を直して `docker compose up -d` を実行します。
+- パスワードを空にしても、発行済みのトークン・ロードしたモデル・設定はそのまま使えます。
+- この構成では、localhost からでも認証は省略されません。
 
 ### B-5. クライアントから使う
 
 | クライアント | 設定 |
 |---|---|
-| FusenRust・koe-client | URL `http://<LXC の IP>:18790`、発行したトークン。録音は `local_mic`（クライアントのマイク → `/stream`）を使う |
-| 自作のアプリ | [docs/API.md](API.md) を参照。`Authorization: Bearer <トークン>` |
-| ブラウザ（WebUI の音声入力） | https が必要（次の B-6）。http のままだと、ブラウザがマイクを許可しない |
+| FusenRust・koe-client | URL `https://<ドメイン>`、発行したトークン。録音は `local_mic`（クライアントのマイク → `/stream`） |
+| 自作のアプリ | [docs/API.md](API.md) を参照。ベース URL は `https://<ドメイン>/api/v1`、`Authorization: Bearer <トークン>` |
+| ブラウザの WebUI | 管理画面（`/admin/`）の「音声入力」「ファイル」タブも使えます（管理用パスワードが必要） |
 
-ファイルの文字起こし（WebUI の「ファイル」タブ、`/transcribe/file`）は、マイクを使わないので http のままでも使えます。
-
-### B-6. https の中継（ブラウザのマイクを使う場合だけ）
-
-ブラウザは、http で開いたページにマイクを許可しません。Caddy で https の中継を立て、LAN 用の自前の認証局で証明書を発行します。
-
-1. `.env` の `KOE_HOST` を、ブラウザで開くときのホスト名か IP にします（例 `KOE_HOST=192.168.1.50` や `KOE_HOST=koe.lan`）。ホスト名にする場合は、DNS か各 PC の hosts に登録してください。
-2. 中継も起動します。
-   ```bash
-   docker compose --profile https up -d
-   ```
-3. 認証局の証明書（`root.crt`）を取り出します（Caddy が最初に起動したときに作られます）。
-   ```bash
-   docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./koe-root.crt
-   ```
-4. `koe-root.crt` を、ブラウザで使う各端末に「信頼するルート証明書」として入れます。
-
-   | 端末 | 入れ方 |
-   |---|---|
-   | Windows | `koe-root.crt` を開く →「証明書のインストール」→「ローカル コンピューター」→「信頼されたルート証明機関」 |
-   | CachyOS（Chrome 系） | `sudo trust anchor koe-root.crt` |
-   | Firefox | 設定 → プライバシーとセキュリティ → 証明書を表示 → 認証局証明書 → 読み込む（「ウェブサイトの識別に使用する」にチェック） |
-   | Android | 設定 → セキュリティ → 暗号化と認証情報 → 証明書のインストール → CA 証明書 |
-
-5. `https://<KOE_HOST>/` を開きます（`KOE_HTTPS_PORT` を変えたなら `https://<KOE_HOST>:<ポート>/`）。
-
-- 中継を通るアクセスは LAN からのアクセスとして扱われます（ログインかトークンが必要）。
-- https にしても、`http://<LXC の IP>:18790` は今までどおり使えます（FusenRust などはこちらでよい）。
-- この認証局の証明書は、koe 以外のサイトの証明書も作れてしまいます。信頼する端末は自分のものだけにしてください。
-
-### B-7. 運用
+### B-6. 運用
 
 | やること | コマンド（`/opt/koe/deploy/docker` で） |
 |---|---|
-| ログを見る | `docker compose logs -f koe` |
-| 止める・起動 | `docker compose stop` / `docker compose start`（https も使うなら `--profile https` を付ける） |
+| ログを見る | `docker compose logs -f koe`（Caddy は `docker compose logs -f caddy`） |
+| 止める・起動 | `docker compose stop` / `docker compose start` |
+| 管理画面を開ける・閉じる | `.env` の `KOE_ADMIN_PASSWORD` を書く・空にする → `docker compose up -d` |
 | 更新する | `git pull && docker compose up -d --build` |
 | 古いイメージを消す | `docker image prune` |
-| 設定を手で変える | `docker compose exec koe sh -c 'cat /data/config.toml'` で確認。変更は WebUI の「設定」から |
 | バックアップ | `docker run --rm -v koe_koe-data:/data -v "$PWD":/backup debian:trixie-slim tar czf /backup/koe-data.tgz -C /data --exclude=./models .` |
 | 復元 | `docker run --rm -v koe_koe-data:/data -v "$PWD":/backup debian:trixie-slim tar xzf /backup/koe-data.tgz -C /data`（ファイルの所有者は UID 10001） |
 
-- LXC の起動時に koe も自動で起動します（`restart: unless-stopped`）。
+- LXC の起動時に koe と Caddy も自動で起動します（`restart: unless-stopped`）。
 - Proxmox のスナップショットやバックアップ（vzdump）でも、ボリュームごと保存できます。
+- `caddy-data` のボリュームは消さないでください。証明書を取り直すことになり、Let's Encrypt の回数制限にかかることがあります。
+
+### B-7. うまくいかないとき
+
+| 症状 | 原因と対処 |
+|---|---|
+| Caddy のログに `challenge failed` / `timeout during connect` | インターネットから 80・443 番が LXC に届いていない。ルーターのポート転送と DNS の A レコードを確認 |
+| LAN の中からドメインで開けない（外からは開ける） | ヘアピン NAT が使えない。LAN の DNS（ルーターや Pi-hole など）でドメインを LXC の IP に向ける |
+| `/admin/` が 404 | `.env` の `KOE_ADMIN_PASSWORD` が空か、`docker compose up -d` をしていない。`docker compose logs koe` に「管理用パスワードが必須のモードです」と出ていれば有効 |
+| koe が起動しない（`KOE_ADMIN_PASSWORD は 12 文字以上…`） | パスワードが短い |
+| クライアントが 401 | トークンが違う・無効にされた |
 
 ### B-8. 注意
 
-- **インターネットには公開しないでください**（LAN まで）。http ではトークンが平文で流れます。外から使いたいときは VPN を使ってください。
-- 必要なら、Proxmox のファイアウォールで 18790 番（と https のポート）を LAN からだけ許可してください。
-- 「サーバのマイク」は使えません。WebUI で選ぶとエラー（`capture_failed`）になります。
+- `.env` にはパスワードが平文で入ります。`chmod 600 .env` にして、git には入れないでください（`.gitignore` 済み）。管理が終わったら空に戻すのがおすすめです。
+- `docker inspect koe` で環境変数（パスワード）が見えます。LXC に入れる人を限ってください。
+- API のトークンは、使わなくなったら管理画面で無効にしてください。
 
 ---
 

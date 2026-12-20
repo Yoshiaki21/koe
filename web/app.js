@@ -265,7 +265,8 @@ async function startRec(ui) {
     return;
   }
   rec.ctx = new AudioContext();
-  await rec.ctx.audioWorklet.addModule("/worklet.js");
+  // WebUI を /admin/ などに置いたときも読めるよう、相対パスにする
+  await rec.ctx.audioWorklet.addModule("worklet.js");
   const src = rec.ctx.createMediaStreamSource(rec.stream);
   rec.node = new AudioWorkletNode(rec.ctx, "koe-capture");
   src.connect(rec.node);
@@ -750,6 +751,10 @@ async function loadConfig() {
   }
   $("#rule-rows").replaceChildren(...config.postprocess.replacements.map(ruleRow));
   $("#pw-current-label").classList.toggle("hidden", !(session && session.password_set));
+  // パスワードが環境変数で決まっているときは、変更のフォームを出さない
+  const fixed = !!(session && session.password_fixed);
+  $("#pw-fixed").classList.toggle("hidden", !fixed);
+  $("#password-form").classList.toggle("hidden", fixed);
 }
 
 function ruleRow(r = { from: "", to: "", regex: false }) {

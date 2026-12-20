@@ -69,7 +69,7 @@ cargo build --release
 常駐させる方法は2つ用意しています。手順は **[docs/DEPLOY.md](docs/DEPLOY.md)** にあります。
 
 - **自分の PC で使う**（CachyOS）：podman ＋ systemd のユーザーサービス。この PC のマイク・再生中の音声を使う
-- **サーバに置いて API で使う**（Proxmox VE の LXC）：docker compose。マイクはクライアント側。ブラウザ用の https の中継（Caddy）も付けられる
+- **サーバに置いて API で使う**（Proxmox VE の LXC）：docker compose。ドメイン＋ Let's Encrypt の https（Caddy）。マイクはクライアント側。管理画面は `https://<ドメイン>/admin/`（`.env` に管理用パスワードを書いたときだけ）
 
 ## はじめかた
 
@@ -103,7 +103,7 @@ cargo build --release
 
 LAN から `http://` で開いた場合、ブラウザはマイクとクリップボードの使用を許可しません。これは安全な接続（https）を求めるブラウザの仕様です。その場合は、入力元に「サーバのマイク」を選ぶか、ファイルの文字起こしを使ってください。
 
-インターネットへの公開は想定していません。
+インターネットに公開する場合は、[docs/DEPLOY.md](docs/DEPLOY.md) の B（ドメイン＋ Let's Encrypt の https、管理画面は `/admin/` でパスワードを設定したときだけ）の構成を使ってください。
 
 ## コマンドライン
 

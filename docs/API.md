@@ -54,7 +54,7 @@ http://<host>:<port>/api/v1
 
 - 既定は `http://127.0.0.1:18790`。LAN から使うには、koe 側で `config.toml` の `[server] bind = "0.0.0.0"` が必要です。
 - WebSocket は `ws://<host>:<port>/api/v1/stream` のように `ws://` を使います。
-- koe 自体は https を提供しません。
+- koe 自体は https を提供しません。インターネットに公開する構成（docs/DEPLOY.md の B）では、前に置いた Caddy が https にします。ベース URL は `https://<ドメイン>/api/v1`、WebSocket は `wss://<ドメイン>/api/v1/stream` です。
 
 ### 2.2 トークン
 
@@ -556,5 +556,5 @@ HTTP では `{"error":{"code","message"}}`、WebSocket・NDJSON では `{"type":
 
 - 発話の区切り方（無音の長さなど）は koe の設定（WebUI の「設定」）で決まり、クライアントからは変えられません。
 - 認識結果のテキストと音声は、koe のログに出ません（koe のデバッグ設定を有効にしたときだけ）。
-- インターネットへの公開は想定していません（LAN まで）。http なので、LAN ではトークンが平文で流れます。
+- http で使うと、トークンが平文で流れます。LAN の外から使うときは、https の構成（docs/DEPLOY.md の B）にしてください。
 - API に互換性のない変更をするときは、パスのバージョン（`/api/v1`）を上げます。`v1` の中では、イベントや項目の**追加**だけを行います。

@@ -9,7 +9,7 @@
 - 認識エンジンは **Kanaria v1.0**（Parakeet-Inc、RNN-T、約2.6億パラメータ、Apache-2.0）。推論は **sherpa-onnx** の CPU 推論で行う。
 - 操作は **ブラウザの WebUI** から行う。音声入力、モデル管理、トークン管理、設定をすべて WebUI でできるようにする。
 - **HTTP/WebSocket API** を公開し、FusenRust などの他アプリから音声入力を使えるようにする。
-- 個人利用で、LAN 内からの利用までを想定する。インターネットへの公開は対象外。
+- 個人利用。通常は LAN 内まで。インターネットに公開するのは、デプロイの B 構成（ドメイン＋ Let's Encrypt の https、管理はパスワード必須のモード）だけ（docs/DEPLOY.md）。
 
 ### 対象外（保留）
 - IME 経由での入力（どのアプリにも直接入力できる方式）
@@ -316,7 +316,12 @@ encoder = "onnx/v1_0/encoder.onnx"
 
 ## 15. CLI
 ```
-koe [serve] [--bind A] [--port P] サーバを起動する（既定）。bind/port は環境変数 KOE_BIND/KOE_PORT でも指定でき、config.toml より優先（書き戻さない）。SIGINT と SIGTERM で終了
+koe [serve] [--bind A] [--port P] [--webui-path /admin] [--admin-require-password]
+                                  サーバを起動する（既定）。環境変数 KOE_BIND / KOE_PORT / KOE_WEBUI_PATH /
+                                  KOE_ADMIN_REQUIRE_PASSWORD でも指定でき、config.toml より優先（書き戻さない）。
+                                  管理用パスワードは環境変数 KOE_ADMIN_PASSWORD だけ（12 文字以上。あれば常に優先し、WebUI からは変えられない）。
+                                  パスワード必須のモードでは、パスワードがなければ WebUI と管理 API は 404、localhost でも認証を省略しない。
+                                  SIGINT と SIGTERM で終了
 koe transcribe <file> [--model ID] [--format text|srt|tsv] [--postprocess]
                                   音声ファイルを認識して標準出力に出す（55秒を超えるものは VAD で区切る）
 koe bench <dir> [--model ID ...]  CER と RTF を測定して表で出す

@@ -1,9 +1,9 @@
 # koe を docker compose で動かす（Proxmox VE の LXC コンテナなど、マイクのないサーバ向け）。
 # 録音はクライアント側（koe-client・FusenRust・ブラウザ）で行い、音声を API で送る。
+# ドメインと Let's Encrypt の証明書で https にする（Caddy）。管理画面は https://<ドメイン>/admin/
 #
-#   cp .env.example .env    # 必要なら値を変える
-#   docker compose up -d --build                    # koe だけ（http）
-#   docker compose --profile https up -d --build    # ブラウザのマイクを使うなら https の中継（Caddy）も
+#   cp .env.example .env && chmod 600 .env   # ドメインなどを書く
+#   docker compose up -d --build
 #
 # 手順は docs/DEPLOY.md の「B. Proxmox VE の LXC（docker compose）」
 
@@ -18,35 +18,42 @@ services:
     image: localhost/koe:latest
     container_name: koe
     restart: unless-stopped
-    # ホストのネットワークを使う（LXC の中で localhost から管理できるように。ポートの公開は不要）
+    # ホストのネットワークを使う（Caddy から 127.0.0.1 で中継する）
     network_mode: host
     environment:
-      KOE_BIND: ${KOE_BIND:-0.0.0.0}
+      # 既定では Caddy からだけ受ける。LAN から http で直接使うなら 0.0.0.0
+      KOE_BIND: ${KOE_BIND:-127.0.0.1}
       KOE_PORT: ${KOE_PORT:-18790}
       TZ: ${TZ:-Asia/Tokyo}
+      # WebUI は /admin/。管理用パスワードがなければ /admin と管理 API は 404
+      KOE_WEBUI_PATH: /admin
+      KOE_ADMIN_REQUIRE_PASSWORD: "true"
+      # 管理するときだけ .env に書く（12 文字以上）。空なら管理画面は出ない
+      KOE_ADMIN_PASSWORD: ${KOE_ADMIN_PASSWORD:-}
     volumes:
       # 設定・モデル・トークン・ログ
       - koe-data:/data
     stop_grace_period: 20s
 
-  # ブラウザで LAN から開いてマイクを使うときだけ（ブラウザは https でないとマイクを許可しない）
   caddy:
-    profiles: ["https"]
     image: docker.io/library/caddy:2
     container_name: koe-caddy
     restart: unless-stopped
+    # 80 番（証明書の取得と https への転送）と 443 番で待ち受ける
     network_mode: host
     environment:
-      KOE_HOST: ${KOE_HOST:-}
-      KOE_HTTPS_PORT: ${KOE_HTTPS_PORT:-443}
+      KOE_DOMAIN: ${KOE_DOMAIN:?.env に KOE_DOMAIN を書いてください}
+      ACME_EMAIL: ${ACME_EMAIL:?.env に ACME_EMAIL を書いてください}
       KOE_PORT: ${KOE_PORT:-18790}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      # LAN 用の認証局と証明書（root.crt をクライアントに入れる）
+      # 取得した証明書（消すと取り直しになる。Let's Encrypt の回数制限に注意）
       - caddy-data:/data
+      - caddy-config:/config
     depends_on:
       - koe
 
 volumes:
   koe-data:
   caddy-data:
+  caddy-config:
