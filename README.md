@@ -145,7 +145,7 @@ curl -N -H "Authorization: Bearer koe_..." --data-binary @会議.mp3 \
 | `WS /api/v1/stream` | クライアントから音声（PCM。例：16kHz・s16le・モノラル）を送り、結果を受け取る |
 | `WS /api/v1/capture` | サーバの PC で録音して、結果を受け取る |
 
-詳しくは [docs/SPEC.md](docs/SPEC.md) の11章と16章を見てください。
+組み込み方の詳細（イベントの一覧、エラーコード、各言語の例）は **[docs/API.md](docs/API.md)** にまとめています。
 
 ### Rust から（koe-client）
 

@@ -80,6 +80,7 @@
 | 基準ディレクトリ（config/models/data/logs の場所） | `crates/koe-core/src/paths.rs` |
 | WebUI | `web/index.html`、`web/app.js`、`web/style.css`、`web/worklet.js`（マイク→16kHz s16le） |
 | bench 用音声 | `testdata/`（音声は git 管理外） |
+| 他のアプリ向けの API 仕様書（API を変えたら必ず直す） | `docs/API.md` |
 | フェーズごとの報告 | `docs/progress/phase-N.md` |
 
 ### 4. 設計方針・規約

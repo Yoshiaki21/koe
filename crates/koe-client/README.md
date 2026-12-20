@@ -63,4 +63,4 @@ while let Some(ev) = job.next_event().await {
 - 読める形式：wav、mp3、flac、ogg（Vorbis）、m4a（AAC・ALAC）、aiff、mkv。Opus は読めない。
 - 例：`cargo run -p koe-client --example transcribe_file -- 音声.mp3 [--model …] [--token …]`
 - 動く例：`cargo run -p koe-client --example listen -- --source server-mic|server-loopback|local-mic [--mode ptt] [--token …]`
-- API の詳細は koe の `docs/SPEC.md`（11章と16章 フェーズ2）。
+- API の詳細は koe の `docs/API.md`。
