@@ -325,6 +325,8 @@ async fn run_session(st: AppState, socket: WebSocket, kind: Kind) {
     let mut cap: Option<CaptureRun> = None;
     loop {
         tokio::select! {
+            // Ctrl+C で終了するときは、残りの発話を認識し終えて閉じる（開いたままだとサーバが終わらないため）
+            _ = st.shutdown.cancelled() => break,
             ev = events.recv() => {
                 let m = match ev {
                     Ok(ClientEvent::ModelChanged(id)) => msg(json!({"type": "model_changed", "model": id})),

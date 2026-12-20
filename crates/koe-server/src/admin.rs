@@ -381,5 +381,7 @@ pub async fn events(
         }
     });
     use futures_util::StreamExt;
+    // Ctrl+C で終了するときに閉じる（開いたままだと graceful shutdown が終わらないため）
+    let rest = rest.take_until(st.shutdown.clone().cancelled_owned());
     Sse::new(init.chain(rest)).keep_alive(KeepAlive::default())
 }

@@ -111,6 +111,8 @@ pub struct Inner {
     capture: Mutex<Option<CaptureInfo>>,
     /// ファイルの文字起こしは同時に1つまで
     pub file_jobs: Arc<tokio::sync::Semaphore>,
+    /// 終了の合図（Ctrl+C）。開いたままの接続（SSE・WebSocket・ファイルの文字起こし）はこれで閉じる
+    pub shutdown: tokio_util::sync::CancellationToken,
     capture_counter: AtomicU64,
     utt_counter: AtomicU64,
     pub started: Instant,
@@ -138,6 +140,7 @@ impl Inner {
             compare_audio: Mutex::new(VecDeque::new()),
             capture: Mutex::new(None),
             file_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             capture_counter: AtomicU64::new(0),
             utt_counter: AtomicU64::new(1),
             started: Instant::now(),

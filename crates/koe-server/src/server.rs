@@ -13,6 +13,9 @@ use crate::logging::LogRing;
 use crate::state::{AppState, Inner};
 use crate::{admin, api, files, models, web};
 
+/// Ctrl+C の後、接続が閉じるのを待つ時間
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn router(st: AppState) -> Router {
     let client = Router::new()
         .route("/status", get(api::status))
@@ -85,13 +88,28 @@ pub async fn serve(home: Home, log_level: &str) -> anyhow::Result<()> {
             "LAN に公開していますが、管理用パスワードが未設定です。LAN からの管理はできません"
         );
     }
+    let shutdown = st.shutdown.clone();
     axum::serve(
         listener,
         router(st).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
+    .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("終了します");
+        // WebUI の SSE などの開いたままの接続を閉じる（これがないと Ctrl+C で終わらなかった）
+        shutdown.cancel();
+        // それでも残る接続（アップロード中など）があれば、待たずに終わる
+        tokio::spawn(async {
+            tokio::select! {
+                _ = tokio::time::sleep(SHUTDOWN_GRACE) => {
+                    tracing::warn!("接続が閉じないので、待たずに終了します");
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::warn!("もう一度 Ctrl+C が押されたので、すぐに終了します");
+                }
+            }
+            std::process::exit(0);
+        });
     })
     .await?;
     Ok(())

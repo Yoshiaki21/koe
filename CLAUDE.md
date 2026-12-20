@@ -98,6 +98,7 @@
 - ファイルの文字起こしは同時に1つ、発話ごとに認識キューへ積む（音声入力を長く待たせないため）
 - サーバ側の録音は WebSocket の接続と結びつける（接続が切れたら止める。クライアントが落ちてもマイクを開いたままにしないため）。ptt は `begin`〜`flush` の間だけ使う（音声が流れ続けるため）
 - koe-client は koe-core に依存しない（sherpa-onnx を FusenRust に持ち込まないため。デバイスは koe-audio で共用）
+- 開いたままの接続（SSE・WS・ファイルの文字起こし）は `Inner::shutdown` で閉じる。axum の graceful shutdown は接続が全部閉じるまで待つため（新しく常時接続を足すときは必ずこれを見る）。残っても5秒か2回目の Ctrl+C で終了
 - cpal のストリームは専用スレッドで持つ（OS によってはスレッドをまたげないため）
 
 ### 5. よく使うコマンド
@@ -134,7 +135,7 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 - 数字は漢数字、英字は小文字半角で出る（CER 計測時の表記揺れに注意）
 - LAN から http で WebUI を開くと、ブラウザがマイクとクリップボードを許可しない（secure context が必要）
 - ログのローテーションは UTC の日付で切り替わる（tracing-appender の仕様）
-- reqwest の既定 TLS は aws-lc-rs。Linux から Windows 向けにはビルドできない（aws-lc-sys が MSVC の C コンパイラを要る）。Windows では cmake/NASM が要る可能性（未確認）
+- reqwest の既定 TLS は aws-lc-rs。Linux から Windows 向けにはビルドできない（aws-lc-sys が MSVC の C コンパイラを要る）。Windows でのビルドには Visual Studio Build Tools（「C++ によるデスクトップ開発」）が要る。これで Windows 上でビルド・動作することをユーザーが確認済み
 
 ### 7. 変更履歴（任意）
 - 2026-12-20: フェーズ0完了。エンジンは sherpa-transducer に決定。SPEC.md を docs/ に移動

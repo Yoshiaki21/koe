@@ -196,7 +196,18 @@ async fn run(
     let (mut segments, mut decode_ms, mut skipped) = (0usize, 0u64, 0usize);
     let mut failed: Option<(String, String)> = None;
     let mut disconnected = false;
-    while let Some(ev) = ev_rx.recv().await {
+    loop {
+        let ev = tokio::select! {
+            ev = ev_rx.recv() => match ev {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = st.shutdown.cancelled() => {
+                tracing::info!("サーバを終了するので、ファイルの文字起こしをやめました");
+                disconnected = true;
+                break;
+            }
+        };
         let msg = match ev {
             LongformEvent::Info(_) => continue,
             LongformEvent::Progress { position_ms } => {
