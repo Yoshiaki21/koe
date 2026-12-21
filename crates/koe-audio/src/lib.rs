@@ -74,7 +74,7 @@ pub struct DeviceList {
 pub enum CaptureEvent {
     /// モノラルの f32（`Capture::sample_rate` のレート）
     Samples(Vec<f32>),
-    /// デバイスが切れたなど。この後は音声が届かないことがある
+    /// デバイスが切れたなど。この後は音声が届かないことがある（音の途切れなど、録音が続くものは届かない）
     Error(String),
 }
 
@@ -332,7 +332,20 @@ where
                 .collect();
             sink(CaptureEvent::Samples(mono));
         },
-        move |e| err_sink(CaptureEvent::Error(e.to_string())),
+        move |e: cpal::Error| {
+            // 録音が続くもの（音の途切れ・経路の切り替え）は伝えない。WASAPI のループバックは
+            // 再生の開始・停止のたびに途切れ（Xrun）を出すので、伝えるとすぐ止まってしまう
+            if matches!(
+                e.kind(),
+                cpal::ErrorKind::Xrun
+                    | cpal::ErrorKind::DeviceChanged
+                    | cpal::ErrorKind::RealtimeDenied
+            ) {
+                tracing::debug!("録音中の警告（続けます）: {e}");
+                return;
+            }
+            err_sink(CaptureEvent::Error(e.to_string()))
+        },
         None,
     )
     .map_err(|e| AudioError::Open(e.to_string()))
