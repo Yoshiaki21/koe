@@ -200,7 +200,7 @@ curl -H "Authorization: Bearer $KOE_TOKEN" --data-binary @memo.wav \
 | 本文 | 音声ファイルのバイト列そのまま。2GB まで |
 | 応答 | `200`、`Content-Type: application/x-ndjson`。1行に1つの JSON を、処理が進むたびに送る |
 
-無音で発話ごとに区切りながら認識し、区切れたところから順に返します。
+無音で発話ごとに区切りながら認識し、区切れたところから順に返します。区切りには VAD を使いますが、VAD が発話と判定しなかった区間も、音が鳴っていれば（-40 dBFS 以上）認識します（声によって VAD が取りこぼすため）。BGM や雑音だけの区間からも、余計な文字が出ることがあります。
 
 ```bash
 curl -N -H "Authorization: Bearer $KOE_TOKEN" --data-binary @meeting.mp3 \
