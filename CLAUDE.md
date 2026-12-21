@@ -67,7 +67,7 @@
 | ログ（ファイル・WebUI 用の直近ログ） | `crates/koe-server/src/logging.rs` |
 | bench / install-service | `crates/koe-server/src/bench.rs` / `service.rs` |
 | config.toml の項目・既定値・書き戻し | `crates/koe-core/src/config.rs`（`DEFAULT_CONFIG_TOML` と構造体の両方を直す） |
-| 発話の区切り（VAD・ptt） | `crates/koe-core/src/segmenter.rs` |
+| 発話の区切り（VAD・ptt・VAD が落とした音を音量で拾う） | `crates/koe-core/src/segmenter.rs` |
 | 認識キュー（1本の専用スレッド。複数モデル・メインモデル・比較） | `crates/koe-core/src/queue.rs` |
 | 比較モード（WS の compare、testdata への保存） | `crates/koe-server/src/state.rs`（`compare_utterance` / `save_compare`）、WebUI は `app.js` の「比較」 |
 | 置換ルール | `crates/koe-core/src/postprocess.rs` |
@@ -98,7 +98,8 @@
 - 認識結果のテキストは `debug.log_transcripts` のときだけログに出す
 - クライアントはモデルを指定できない。例外はファイルの文字起こしで、ロード済みのモデルから選べる（ロードはさせない。ユーザー決定）
 - ファイルの文字起こしは同時に1つ、発話ごとに認識キューへ積む（音声入力を長く待たせないため）
-- ファイルの文字起こしは、VAD が発話と判定しなかった区間も、音量が -40 dBFS 以上なら発話として認識する（`longform.rs` の `Gaps`。silero VAD が声によって判定をしきい値の近くにし、はっきりした声を落とすため。ユーザー決定）。音声入力には入れていない
+- VAD が発話と判定しなかった音も、音量が -40 dBFS 以上なら発話として認識する（`segmenter.rs` の `SoundTracker`。ファイル・音声入力・ptt 共通。silero VAD が声によって判定をしきい値の近くにし、はっきりした声を落とすため。ユーザー決定）。音の区間が VAD の発話と重なれば捨て、VAD の発話の語尾はその音の終わり＋200ms まで伸ばす。VAD が発話中の間は判定を待つ（順序を保ち、二重に認識しないため）。この発話は `standalone` で、api.rs が別の utt_id を振る
+- WebUI の音声入力の結果は発話ごとに改行する。API の `text` には改行を入れない（整形はクライアントで。ユーザー決定）
 - サーバ側の録音は WebSocket の接続と結びつける（接続が切れたら止める。クライアントが落ちてもマイクを開いたままにしないため）。ptt は `begin`〜`flush` の間だけ使う（音声が流れ続けるため）
 - koe-client は koe-core に依存しない（sherpa-onnx を FusenRust に持ち込まないため。デバイスは koe-audio で共用）
 - 開いたままの接続（SSE・WS・ファイルの文字起こし）は `Inner::shutdown` で閉じる。axum の graceful shutdown は接続が全部閉じるまで待つため（新しく常時接続を足すときは必ずこれを見る）。残っても5秒か2回目の Ctrl+C で終了

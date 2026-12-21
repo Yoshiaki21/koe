@@ -729,8 +729,21 @@ async fn handle_events(
                     .send(msg(json!({"type": "speech_start", "utt_id": id})))
                     .await;
             }
-            SegEvent::Utterance { samples, .. } => {
-                let id = s.current_utt.take().unwrap_or_else(|| st.next_utt_id());
+            SegEvent::Utterance {
+                samples,
+                standalone,
+                ..
+            } => {
+                let id = if standalone {
+                    // VAD が拾わず音量で見つけた発話。VAD の発話の途中に来ることがあるので、別の番号にする
+                    let id = st.next_utt_id();
+                    let _ = out
+                        .send(msg(json!({"type": "speech_start", "utt_id": id})))
+                        .await;
+                    id
+                } else {
+                    s.current_utt.take().unwrap_or_else(|| st.next_utt_id())
+                };
                 let audio_ms = samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
                 let _ = out
                     .send(msg(

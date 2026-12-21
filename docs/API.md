@@ -308,6 +308,8 @@ ws://127.0.0.1:18790/api/v1/stream
 - `final` は発話の順に届きます。`speech_end` から `final` までは通常 0.05〜0.3 秒です（モデルと PC による）。
 - `speech_start` には必ず対応する `final`（または `error`）が来るとは限りません（ごく短い雑音は捨てられることがあります）。UI の「認識中」表示は `speech_end` から `final` までにするのが確実です。
 - ptt で `flush` しても音声に声がなければ、`final` は来ません。
+- vad では、VAD が発話と判定しなかった音も、音が鳴っていれば（-40 dBFS 以上）発話として認識します（声によって VAD が取りこぼすため）。この発話は、話し終わってから約 0.8 秒（`min_silence_ms`＋0.3 秒）後に `speech_start` と `speech_end` が続けて届きます。VAD の発話の途中に届くこともあるので、`speech_start` と `speech_end` は入れ子になることがあります（例：`speech_start` 2 → `speech_start` 3 → `speech_end` 3 → `speech_end` 2）。発話は `utt_id` で区別してください。
+- `final` の `text` に改行は入りません。発話ごとに改行するなどの整形は、クライアント側で行ってください。
 
 ### 5.4 ptt（Push-to-talk）の使い方
 

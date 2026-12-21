@@ -188,11 +188,13 @@ function updatePttButtons() {
   }
 }
 
+// 発話ごとに行を分ける（カーソルが行の途中なら、前に改行を入れる）。API の結果には改行を入れない
 function insertText(t) {
   if (!t) return;
   const v = textArea.value;
   const start = Math.min(caret.start, v.length);
   const end = Math.min(caret.end, v.length);
+  if (start > 0 && v[start - 1] !== "\n") t = "\n" + t;
   textArea.setRangeText(t, start, end, "end");
   caret = { start: start + t.length, end: start + t.length };
   if (document.activeElement === textArea) textArea.setSelectionRange(caret.start, caret.end);
