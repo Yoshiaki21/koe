@@ -2,6 +2,7 @@
 # 実行ファイルと同じ場所に models.toml があれば、そちらで上書きする。
 #
 # 省略可能な項目：model_type（既定 "transducer"）、feature_dim（既定 80）、pad_ms（既定 0。発話の前後に足す無音）、
+# decoding_method（既定 "greedy_search"。"modified_beam_search" も可）、
 # decoder / joiner / tokens（既定は encoder と同じディレクトリの decoder.onnx / joiner.onnx / tokens.txt）
 
 [[model]]
@@ -63,3 +64,31 @@ repo = "sakurasui/Haas-ja-v1.5-sherpa-onnx-int8"
 revision = "a37a9abef13de1d96eaf3723f791f4c03701cb9c"
 files = ["encoder.int8.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt", "NOTICE", "LICENSE"]
 encoder = "encoder.int8.onnx"
+
+# ReazonSpeech k2 v2（ja-en、2025-01-17）：sherpa-onnx プロジェクトによる配布（Apache-2.0）。
+# hayamimi が日本語に使っているもの。beam のほうが精度が上がる（hayamimi の計測で CER 8.6% → 5.8%）
+[[model]]
+id = "reazonspeech-k2-ja-en-int8"
+name = "ReazonSpeech k2 v2 ja-en（INT8）"
+engine = "sherpa-transducer"
+decoding_method = "modified_beam_search"
+repo = "csukuangfj/reazonspeech-k2-v2-ja-en"
+revision = "12b44671ff48b9aed622551d64e02fea9a2cf870"
+files = ["encoder-epoch-35-avg-1.int8.onnx", "decoder-epoch-35-avg-1.int8.onnx",
+         "joiner-epoch-35-avg-1.int8.onnx", "tokens.txt"]
+encoder = "encoder-epoch-35-avg-1.int8.onnx"
+decoder = "decoder-epoch-35-avg-1.int8.onnx"
+joiner = "joiner-epoch-35-avg-1.int8.onnx"
+
+[[model]]
+id = "reazonspeech-k2-ja-en-fp32"
+name = "ReazonSpeech k2 v2 ja-en（FP32）"
+engine = "sherpa-transducer"
+decoding_method = "modified_beam_search"
+repo = "csukuangfj/reazonspeech-k2-v2-ja-en"
+revision = "12b44671ff48b9aed622551d64e02fea9a2cf870"
+files = ["encoder-epoch-35-avg-1.onnx", "decoder-epoch-35-avg-1.onnx",
+         "joiner-epoch-35-avg-1.onnx", "tokens.txt"]
+encoder = "encoder-epoch-35-avg-1.onnx"
+decoder = "decoder-epoch-35-avg-1.onnx"
+joiner = "joiner-epoch-35-avg-1.onnx"

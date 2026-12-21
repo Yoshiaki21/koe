@@ -33,6 +33,8 @@ WebUI の「モデル」タブ、または `koe download <ID>` で Hugging Face 
 | `haas-ja-v1-int8` | Haas-ja v1.0（INT8） | sherpa-onnx 形式に変換されたもの |
 | `haas-ja-v1-fp32` | Haas-ja v1.0（FP32） | 同上。ファイルが大きい（約 2.5GB） |
 | `haas-ja-v1.5-int8` | Haas-ja v1.5（INT8） | 第三者による非公式の変換 |
+| `reazonspeech-k2-ja-en-int8` | ReazonSpeech k2 v2 ja-en（INT8） | sherpa-onnx の配布。句読点は出ない |
+| `reazonspeech-k2-ja-en-fp32` | ReazonSpeech k2 v2 ja-en（FP32） | 同上 |
 
 - 発話の区切りに使う VAD のモデル（silero VAD）は、初回に自動で取得します
 - 各モデルのライセンスは、配布元の Hugging Face のページで確認してください

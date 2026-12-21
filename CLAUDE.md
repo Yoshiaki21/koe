@@ -32,7 +32,7 @@
 ## 構成
 
 ### 1. プロジェクト概要
-日本語音声認識モデル Kanaria / Haas-ja を sherpa-onnx 経由で Rust から使う、ローカル動作の音声入力サーバ `koe`。WebUI と HTTP/WebSocket API を持つ。
+日本語音声認識モデル Kanaria / Haas-ja / ReazonSpeech を sherpa-onnx 経由で Rust から使う、ローカル動作の音声入力サーバ `koe`。WebUI と HTTP/WebSocket API を持つ。
 
 - 目的: ローカルで高速・高精度な日本語音声入力。FusenRust など他アプリからも使う
 - 想定ユーザー: 個人。通常は LAN 内まで。インターネット公開はデプロイ B（Caddy＋Let's Encrypt、/admin はパスワード必須のモード）だけ（ユーザー決定）
@@ -47,7 +47,7 @@
 - WebUI: 素の HTML/JS/CSS（ビルド工程なし）。release ビルドで rust-embed により埋め込み（debug ビルドはディスクから読む）
 - 音声デバイス: cpal 0.18（Linux は `pipewire` 機能。出力デバイスを入力として開くとループバック。`sink_default` は既定の出力に追従）。`koe-audio` に閉じ込める
 - koe-client: reqwest 0.13 ＋ tokio-tungstenite 0.30（rustls）。FusenRust の fusen-client と同じ構成にそろえた
-- 認識エンジン: `sherpa-transducer` のみ（ユーザー決定）。Kanaria は `model_type = "transducer"`、Haas-ja は sherpa-onnx 形式の変換版を `"nemo_transducer"`・`feature_dim = 128` で読む（自前の変換や ort は使わない）
+- 認識エンジン: `sherpa-transducer` のみ（ユーザー決定）。Kanaria は `model_type = "transducer"`、Haas-ja は sherpa-onnx 形式の変換版を `"nemo_transducer"`・`feature_dim = 128` で読む（自前の変換や ort は使わない）。ReazonSpeech k2 v2 ja-en は `"transducer"` で、`decoding_method = "modified_beam_search"`（greedy より CER が約3ポイント低い）
 
 ### 3. ディレクトリ構造 / Critical Paths（最重要）
 
@@ -129,6 +129,7 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 - **sherpa-onnx の VAD は大きな塊を一度に渡すと区切りを誤る**。必ず 512 サンプルずつ `accept_waveform` する
 - VAD の `pre_roll_ms` は 400（200 だと語頭が欠けた。`min_silence_ms` より短く保つ）。`threshold` を下げると遅れが増え、0.2 以下は雑音で発話が終わらなくなる（計測は docs/progress/vad-tuning.md）
 - silero VAD の判定は 32ms の窓の位置でも変わる。前に足す無音を 32ms ずらすだけで、同じ声を拾ったり落としたりした（testdata/アン_誕生日.wav の「ハッピーバースデー」。threshold 0.3 ならどの位置でも拾えた）。VAD の前に無音を流しても直らない
+- ReazonSpeech は句読点を出さない。ホットワードも使えない（tokens.txt がバイトレベル BPE で bpe.model がない）
 - Kanaria は長い発話（数十秒）だと後半の句読点が消える。短く区切るほうがよい
 - Haas-ja v1.0 は発話の直前の無音が短いと最初の語を落とす → プリセットの `pad_ms = 300` で前後に無音を足している
 - `haas-ja-v1.5-int8` は第三者の非公式変換。公式の `Haas-ja-v1.5-ONNX` は sherpa-onnx 形式ではないので読めない
@@ -153,6 +154,7 @@ cargo check --target x86_64-pc-windows-msvc -p koe-audio                       #
 - 2026-12-20: フェーズ2完了（koe-audio、/capture、koe-client、WebUI の入力元）。main にマージ
 - 2026-12-20: ファイルの文字起こし（mp3 などの読み込み、/transcribe/file、WebUI のファイルタブ）と Ctrl+C の修正。Windows・CachyOS でユーザー確認済み。main にマージ
 - 2026-12-20: README.md に使い方をまとめた（機能・CLI・API を変えたら README も直す）
+- 2026-12-21: ReazonSpeech k2 v2 ja-en（hayamimi の日本語モデル）とプリセットの `decoding_method` を追加
 
 ---
 

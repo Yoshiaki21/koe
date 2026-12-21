@@ -41,7 +41,8 @@ impl SherpaTransducerEngine {
         config.feat_config.feature_dim = preset.feature_dim;
         config.model_config.num_threads = num_threads;
         config.model_config.provider = Some("cpu".into());
-        config.decoding_method = Some("greedy_search".into());
+        // プリセットで選ぶ（ReazonSpeech は modified_beam_search のほうが精度が上がるため）
+        config.decoding_method = Some(preset.decoding_method.clone());
 
         let recognizer = OfflineRecognizer::create(&config).ok_or_else(|| {
             EngineError::Load("sherpa-onnx が OfflineRecognizer を作成できませんでした".into())

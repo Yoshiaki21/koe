@@ -50,6 +50,10 @@ pub struct ModelPreset {
     /// Haas-ja v1.0 は発話の直前の無音が短いと最初の語を落とすため（フェーズ1.5で確認）
     #[serde(default)]
     pub pad_ms: u32,
+    /// sherpa-onnx の decoding_method（"greedy_search" か "modified_beam_search"）。
+    /// ReazonSpeech は beam のほうが精度が上がるため、プリセットごとに選べるようにした
+    #[serde(default = "default_decoding_method")]
+    pub decoding_method: String,
 }
 
 fn default_model_type() -> String {
@@ -57,6 +61,9 @@ fn default_model_type() -> String {
 }
 fn default_feature_dim() -> i32 {
     80
+}
+fn default_decoding_method() -> String {
+    "greedy_search".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,14 +140,20 @@ mod tests {
         assert_eq!(m.model[0].id, "kanaria-v1-q8");
         assert_eq!(m.model[0].model_type, "transducer");
         assert_eq!(m.model[0].feature_dim, 80);
+        assert_eq!(m.model[0].decoding_method, "greedy_search");
         let ids: Vec<&str> = m.model.iter().map(|x| x.id.as_str()).collect();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 7);
         // id の重複がない
         let mut uniq = ids.clone();
         uniq.sort();
         uniq.dedup();
         assert_eq!(uniq.len(), ids.len());
         for p in &m.model {
+            assert!(
+                ["greedy_search", "modified_beam_search"].contains(&p.decoding_method.as_str()),
+                "{}",
+                p.id
+            );
             // encoder などは files に含まれている
             assert!(p.files.contains(&p.encoder), "{}", p.id);
             for f in [&p.decoder, &p.joiner, &p.tokens].into_iter().flatten() {

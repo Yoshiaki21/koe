@@ -373,6 +373,13 @@ koe install-service               systemd のユーザーユニットを作る�
 | `haas-ja-v1-fp32` | `csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0` | 同上。encoder の重みは `encoder.weights`（約2.4GB） |
 | `haas-ja-v1.5-int8` | `sakurasui/Haas-ja-v1.5-sherpa-onnx-int8` | 第三者による非公式の変換。`feature_dim = 128` |
 
+- 追加（2026-12-21）：ReazonSpeech k2 v2 ja-en（hayamimi が日本語に使っているもの）。プリセットに `decoding_method`（既定 `"greedy_search"`）を追加し、このモデルは `"modified_beam_search"` にする（計測は `docs/progress/reazonspeech.md`）
+
+| id | 取得元 | 備考 |
+|---|---|---|
+| `reazonspeech-k2-ja-en-int8` | `csukuangfj/reazonspeech-k2-v2-ja-en` | sherpa-onnx プロジェクトによる配布。icefall の zipformer（`model_type` は既定のまま） |
+| `reazonspeech-k2-ja-en-fp32` | 同上 | |
+
 #### 複数のモデルのロード
 - 複数のモデルを同時にロードできるようにする。そのうち1つを**メインモデル**とし、音声入力・`/transcribe`・`/stream` はメインモデルで認識する。
 - 認識キューは1本のまま（モデルが複数でも、エンジンを同時に呼ばない）。
